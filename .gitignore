@@ -1,0 +1,24 @@
+# Session / machine-local (regenerated or personal)
+viewer_debug.log
+device_type_overrides.json
+_push_mapping.rxc
+rexgen_pull_*.rxc
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+dist/
+build/
+.venv/
+venv/
+
+# Editor / OS
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+Desktop.ini
+.DS_Store

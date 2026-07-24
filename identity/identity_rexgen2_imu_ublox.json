@@ -1,0 +1,161 @@
+{
+  "label": "rexgen2_imu_ublox",
+  "timestamp": "2026-07-23T13:52:07",
+  "dll_path": "1.2.72.0/RGUSBdrv.dll",
+  "dll_size": 73216,
+  "python": "3.14.6 (tags/v3.14.6:c63aec6, Jun 10 2026, 10:13:15) [MSC v.1944 32 bit (Intel)]",
+  "probes": {
+    "export_present": {
+      "DeviceIsReady": true,
+      "DPGetRexgenInfo": true,
+      "GetMicroType": true,
+      "DPGetFirmwareVersion": true,
+      "GetEEPROMPageFormat": true,
+      "DPGetSerialNumber": true,
+      "DPGetHWSettings": true,
+      "DPSDLogCount": true,
+      "DPConfigFileData": true,
+      "DPUSBStartLiveData": true,
+      "DPUSBGetLiveData": true,
+      "DPUSBStopLiveData": true,
+      "GetAccelerometerData": false,
+      "GetGyroData": false,
+      "GetIMUData": false
+    },
+    "DeviceIsReady": [
+      6,
+      6,
+      6
+    ],
+    "DPGetRexgenInfo": {
+      "rc": 0,
+      "partitions": 0,
+      "numeric_serial": 147
+    },
+    "GetMicroType": {
+      "rc": 0,
+      "micro_type": 1
+    },
+    "DPGetFirmwareVersion": {
+      "rc": 0,
+      "major": 3,
+      "minor": 89,
+      "branch": 4,
+      "fw_type": 3,
+      "formatted": "3.89.4 RC"
+    },
+    "comms_module": {
+      "rc": 0,
+      "major": 253,
+      "minor": 216,
+      "branch": 4,
+      "fw_type": 3,
+      "major_hex": "0x00FD",
+      "plausible_version": true,
+      "matches_no_wifi_sentinel": false,
+      "interpretation": "Wi-Fi firmware answered (unexpected on AIR / ReXgen 2)"
+    },
+    "serial_record": {
+      "rc": 0,
+      "layout_rc": 0,
+      "field_sizes": [
+        2,
+        2,
+        2,
+        4,
+        10,
+        30
+      ],
+      "layout_matches_known": true,
+      "raw_hex": "01000100030093060000534e303030313638330052455830315f41315f423030335f534e3030303136383300000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000058",
+      "decoded": {
+        "version_byte": 1,
+        "location": 1,
+        "batch": 3,
+        "number": 1683,
+        "sn_short": "SN0001683",
+        "sn_long": "REX01_A1_B003_SN0001683",
+        "formatted": "REX01_A1_B003_SN0001683"
+      }
+    },
+    "eeprom_pages": {
+      "page_0": {
+        "rc": 0,
+        "hex": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "field_sizes_first6": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "page_1": {
+        "rc": 0,
+        "hex": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "field_sizes_first6": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "page_2": {
+        "rc": 0,
+        "hex": "020202040a1e0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "field_sizes_first6": [
+          2,
+          2,
+          2,
+          4,
+          10,
+          30
+        ]
+      },
+      "page_3": {
+        "rc": 0,
+        "hex": "0208020202020202020202020202020201000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "field_sizes_first6": [
+          2,
+          8,
+          2,
+          2,
+          2,
+          2
+        ]
+      }
+    },
+    "DPGetHWSettings": {
+      "rc": 0,
+      "hex": "01006ff73562000000000100020002000000020001000100000000000100030001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000c"
+    },
+    "DPSDLogCount": {
+      "rc": 0,
+      "log_count": 24
+    },
+    "active_config": {
+      "rc": 6,
+      "path": "identity/rexgen2_imu_ublox_active_config.rxc",
+      "exists": true,
+      "size_bytes": 984
+    },
+    "GetConnected": {
+      "rc": 7,
+      "out_value": 0,
+      "signature_assumed": "u8 fn(u8* out)"
+    },
+    "CANBusCount": {
+      "rc": 7,
+      "out_value": 0,
+      "signature_assumed": "u8 fn(u8* out)"
+    },
+    "IsDeviceLocked": {
+      "rc": 7,
+      "out_value": 0,
+      "signature_assumed": "u8 fn(u8* out)"
+    }
+  }
+}

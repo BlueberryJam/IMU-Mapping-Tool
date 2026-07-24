@@ -1,0 +1,161 @@
+{
+  "label": "rexgen2",
+  "timestamp": "2026-07-21T15:45:29",
+  "dll_path": "1.2.72.0/RGUSBdrv.dll",
+  "dll_size": 73216,
+  "python": "3.14.6 (tags/v3.14.6:c63aec6, Jun 10 2026, 10:13:15) [MSC v.1944 32 bit (Intel)]",
+  "probes": {
+    "export_present": {
+      "DeviceIsReady": true,
+      "DPGetRexgenInfo": true,
+      "GetMicroType": true,
+      "DPGetFirmwareVersion": true,
+      "GetEEPROMPageFormat": true,
+      "DPGetSerialNumber": true,
+      "DPGetHWSettings": true,
+      "DPSDLogCount": true,
+      "DPConfigFileData": true,
+      "DPUSBStartLiveData": true,
+      "DPUSBGetLiveData": true,
+      "DPUSBStopLiveData": true,
+      "GetAccelerometerData": false,
+      "GetGyroData": false,
+      "GetIMUData": false
+    },
+    "DeviceIsReady": [
+      6,
+      6,
+      6
+    ],
+    "DPGetRexgenInfo": {
+      "rc": 0,
+      "partitions": 4,
+      "numeric_serial": 171
+    },
+    "GetMicroType": {
+      "rc": 0,
+      "micro_type": 1
+    },
+    "DPGetFirmwareVersion": {
+      "rc": 0,
+      "major": 3,
+      "minor": 89,
+      "branch": 7,
+      "fw_type": 3,
+      "formatted": "3.89.7 RC"
+    },
+    "comms_module": {
+      "rc": 0,
+      "major": 65533,
+      "minor": 215,
+      "branch": 7,
+      "fw_type": 3,
+      "major_hex": "0xFFFD",
+      "plausible_version": false,
+      "matches_rexgen2_no_radio_baseline": true,
+      "interpretation": "no radio module (sentinel response)"
+    },
+    "serial_record": {
+      "rc": 0,
+      "layout_rc": 0,
+      "field_sizes": [
+        2,
+        2,
+        2,
+        4,
+        10,
+        30
+      ],
+      "layout_matches_known": true,
+      "raw_hex": "130001001400ab140000534e303030353239310052455831395f41315f423032305f534e30303035323931000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a7",
+      "decoded": {
+        "version_byte": 19,
+        "location": 1,
+        "batch": 20,
+        "number": 5291,
+        "sn_short": "SN0005291",
+        "sn_long": "REX19_A1_B020_SN0005291",
+        "formatted": "REX19_A1_B020_SN0005291"
+      }
+    },
+    "eeprom_pages": {
+      "page_0": {
+        "rc": 0,
+        "hex": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "field_sizes_first6": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "page_1": {
+        "rc": 0,
+        "hex": "0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "field_sizes_first6": [
+          0,
+          0,
+          0,
+          0,
+          0,
+          0
+        ]
+      },
+      "page_2": {
+        "rc": 0,
+        "hex": "020202040a1e0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "field_sizes_first6": [
+          2,
+          2,
+          2,
+          4,
+          10,
+          30
+        ]
+      },
+      "page_3": {
+        "rc": 0,
+        "hex": "0208020202020202020202020202020201000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "field_sizes_first6": [
+          2,
+          8,
+          2,
+          2,
+          2,
+          2
+        ]
+      }
+    },
+    "DPGetHWSettings": {
+      "rc": 0,
+      "hex": "03008ba53e6a00000000010002000000000000000100010000000000000000000100000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e1"
+    },
+    "DPSDLogCount": {
+      "rc": 0,
+      "log_count": 0
+    },
+    "active_config": {
+      "rc": 6,
+      "path": "identity/rexgen2_active_config.rxc",
+      "exists": true,
+      "size_bytes": 3306
+    },
+    "GetConnected": {
+      "rc": 7,
+      "out_value": 0,
+      "signature_assumed": "u8 fn(u8* out)"
+    },
+    "CANBusCount": {
+      "rc": 7,
+      "out_value": 0,
+      "signature_assumed": "u8 fn(u8* out)"
+    },
+    "IsDeviceLocked": {
+      "rc": 7,
+      "out_value": 0,
+      "signature_assumed": "u8 fn(u8* out)"
+    }
+  }
+}

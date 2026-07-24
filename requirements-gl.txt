@@ -1,0 +1,15 @@
+# Optional GPU renderer dependencies.
+#
+# The core viewer runs on pure Python + tkinter with NO third-party packages,
+# so it still works on a locked-down bench PC with no pip access. These are
+# only needed for the OpenGL renderer (the detailed FBX enclosure). Without
+# them the tool falls back to the software Tk renderer and says why.
+#
+#     py -3-32 -m pip install -r requirements-gl.txt
+#
+# Note: install under 32-bit Python (RGUSBdrv.dll is x86).
+
+PyOpenGL
+pyopengltk
+Pillow
+numpy
