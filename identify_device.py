@@ -38,25 +38,13 @@ from datetime import datetime
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from device_ident import model_for_version  # noqa: E402
-
-DLL_SEARCH = (
-    r"C:\Program Files (x86)\Influx Technology\ReXdesk\RGUSBdrv.dll",
-    r"C:\Program Files\Influx Technology\ReXdesk\RGUSBdrv.dll",
-)
+from device_ident import find_dll, model_for_version  # noqa: E402
 
 U8 = c_ubyte
 
 # EEPROM page-2 field widths that decode the manufacturing serial record.
 # Proven on the bench unit; see 01_Documentation/.../dpgetrexgeninfo.md
 SERIAL_LAYOUT = [2, 2, 2, 4, 10, 30]
-
-
-def find_dll() -> str | None:
-    for path in DLL_SEARCH:
-        if os.path.isfile(path):
-            return path
-    return None
 
 
 def ascii_field(raw: bytes) -> str:

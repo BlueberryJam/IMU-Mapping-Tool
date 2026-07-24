@@ -291,9 +291,6 @@ class Mesh:
         # Drawn after `faces` so small parts (FAKRA, LEDs) are not buried by
         # the painter's sort when they sit flush against the enclosure.
         self.overlay_faces: list[tuple[tuple[int, ...], str]] = []
-        # World Z of the enclosure underside. Antenna stubs / LEDs stick out
-        # past this; the floor still sits under the body so it rests flush.
-        self.floor_z: float = -0.35
         # Optional top-face image: {"path": str, "corners": (4 Vec3, CCW from +Z),
         # "uvs": ((u,v)x4)}. Drawn after the solid mesh when the face is visible.
         self.decal: dict | None = None
@@ -350,7 +347,6 @@ def air_mesh() -> Mesh:
     # Main enclosure (FBX Encloser ~1.54 x 2.37 x 0.71 in IMU frame).
     # Half-extents: X 0.77, Y 1.185 (ends -1.225..+1.145), Z 0.355.
     mesh.add_box((0.0, -0.04, 0.0), (1.54, 2.37, 0.71), BODY_AIR, BODY_AIR_TOP)
-    mesh.floor_z = -0.355
     # FAKRA pair on the -Y end -- identical housings, blue and red.
     # overlay=True: drawn after the body so the end face cannot bury them
     # (that looked like hollow / back-face-culled cubes). Far-side overlays
@@ -389,7 +385,6 @@ def rexgen2_mesh() -> Mesh:
     # Black-plastic enclosure (FBX Black Plastic ~2.05 x 1.52 x 0.56).
     # Centre (-0.14,0,-0.02); half X 1.025 -> ends -1.165..+0.885; Y ±0.76; Z -0.30..+0.26
     mesh.add_box((-0.14, 0.0, -0.02), (2.05, 1.52, 0.56), BODY, BODY_TOP)
-    mesh.floor_z = -0.30
     # Charger flush on +X end (body +X at +0.885; half-depth 0.20).
     mesh.add_box((1.065, -0.02, 0.02), (0.40, 0.52, 0.37), CHARGER)
     # Metal / gold flush on -X end (body -X at -1.165).
@@ -422,11 +417,6 @@ def device_mesh(model_key: str) -> Mesh:
 def rexgen_mesh(has_modem: bool) -> Mesh:
     """Back-compat wrapper: modem => AIR, otherwise ReXgen 2."""
     return air_mesh() if has_modem else rexgen2_mesh()
-
-
-def mesh_half_height(mesh: Mesh) -> float:
-    """Distance from origin down to the floor contact plane."""
-    return abs(getattr(mesh, "floor_z", -0.35))
 
 
 # ---------------------------------------------------------------- renderer ---
@@ -520,11 +510,9 @@ class Renderer:
              show_grid: bool = True, show_ublox_axes: bool = False,
              axis_basis: Mat3 | None = None,
              show_arcs: bool = False,
-             attitude_angles: tuple | None = None) -> None:
+             attitude_angles: tuple | None = None,
+             show_nav_cube: bool = True) -> None:
         """Render one frame. Caller is responsible for clearing the canvas."""
-        # Floor under the body's underside so the device rests flush when level.
-        self.GRID_Z = -mesh_half_height(mesh)
-
         # World-space overlays (grid / arcs / triad) use self.view WITHOUT the
         # device attitude -- same order as gl_render._render_scene.
         if show_grid:
@@ -581,6 +569,8 @@ class Renderer:
                 self._draw_ublox_axes(matrix, width, height)
         if gravity is not None:
             self._draw_gravity(gravity, matrix, width, height)
+        if show_nav_cube:
+            self._draw_nav_cube(width, height, attitude)
 
     def _draw_decal(self, decal: dict, matrix: Mat3,
                     width: int, height: int) -> None:
@@ -658,16 +648,12 @@ class Renderer:
             return None
         return ImageTk.PhotoImage(warped)
 
-    # Floor plane geometry. GRID_Z is set per frame from the mesh half-height
-    # so AIR (taller) and ReXgen 2 (thinner) both sit flush when level.
-    #
-    # TRADE-OFF, chosen deliberately: because the mesh rotates about its centre
-    # rather than about a contact point, tilting swings the corners below the
-    # plane. Clearing that entirely would leave the device hovering a full
-    # body-height above the floor at rest. Resting flush was preferred.
+    # Reference plane through the model origin (Z=0). The gimbal and mesh
+    # centre sit on this plane; tilting swings half the body below it -- that
+    # is the attitude readout, not a table the device rests on.
     GRID_HALF = 6
     GRID_STEP = 0.5
-    GRID_Z = -0.35
+    GRID_Z = 0.0
 
     def _draw_grid(self, width: int, height: int) -> None:
         """Level world-space floor, drawn in fixed space (no device attitude).
@@ -754,6 +740,61 @@ class Renderer:
             p = self.project(transform(self.view, label_pos), width, height)
             self.canvas.create_text(p[0], p[1], text=label, fill=colour,
                                     font=("Consolas", 9, "bold"))
+
+    # Enclosure faces in the sensor/body frame, matching imu_rxc.FACE_VECTORS
+    # and the GL nav cube (FRONT=+X, BACK=-X, LEFT=+Y, RIGHT=-Y, TOP=+Z,
+    # BOTTOM=-Z). Label colour matches the axis that face sits on.
+    def _nav_faces(self):
+        return (
+            ("FRONT",  (1.0, 0.0, 0.0), self.AXIS_X,
+             [(1, -1, -1), (1, 1, -1), (1, 1, 1), (1, -1, 1)]),
+            ("BACK",   (-1.0, 0.0, 0.0), self.AXIS_X,
+             [(-1, 1, -1), (-1, -1, -1), (-1, -1, 1), (-1, 1, 1)]),
+            ("LEFT",   (0.0, 1.0, 0.0), self.AXIS_Y,
+             [(1, 1, -1), (-1, 1, -1), (-1, 1, 1), (1, 1, 1)]),
+            ("RIGHT",  (0.0, -1.0, 0.0), self.AXIS_Y,
+             [(-1, -1, -1), (1, -1, -1), (1, -1, 1), (-1, -1, 1)]),
+            ("TOP",    (0.0, 0.0, 1.0), self.AXIS_Z,
+             [(-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)]),
+            ("BOTTOM", (0.0, 0.0, -1.0), self.AXIS_Z,
+             [(1, -1, -1), (-1, -1, -1), (-1, 1, -1), (1, 1, -1)]),
+        )
+
+    def _draw_nav_cube(self, width: int, height: int,
+                       attitude: Mat3) -> None:
+        """Labelled orientation cube in the top-right corner.
+
+        Tilts with the device so FRONT/TOP/… stay glued to the same enclosure
+        faces as the mesh — useful for seeing which case face points skyward.
+        """
+        matrix = mat_mul(self.view, attitude)
+        cx, cy = width - 64, 64
+        s, h = 24.0, 0.95
+
+        def to_screen(v: Vec3) -> tuple[float, float]:
+            w = transform(matrix, (v[0] * h, v[1] * h, v[2] * h))
+            return (cx + w[0] * s, cy - w[1] * s)
+
+        visible = []
+        for name, normal, colour, quad in self._nav_faces():
+            wn = transform(matrix, normal)
+            if wn[2] <= 0.02:                 # back-facing; hidden on a solid cube
+                continue
+            visible.append((name, colour, quad, wn[2]))
+
+        # Faces first (opaque), then labels so text is never overdrawn.
+        for _name, _colour, quad, facing in visible:
+            pts = [to_screen(v) for v in quad]
+            flat = [c for p in pts for c in p]
+            grey = int(min(1.0, 0.15 + 0.16 * facing) * 255)
+            fill = f"#{grey:02x}{grey:02x}{min(255, grey + 8):02x}"
+            self.canvas.create_polygon(*flat, fill=fill, outline="#6f747c",
+                                       width=1)
+        for name, colour, _quad, _facing in visible:
+            normal = next(n for nm, n, _c, _q in self._nav_faces() if nm == name)
+            lp = to_screen(tuple(c * 1.05 for c in normal))
+            self.canvas.create_text(lp[0], lp[1], text=name, fill=colour,
+                                    font=("Consolas", 8, "bold"))
 
     def _draw_rotation_arcs(self, angles: tuple, width: int,
                             height: int) -> None:

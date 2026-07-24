@@ -4,16 +4,31 @@ from __future__ import annotations
 
 import unittest
 
+import math
+
 from imu_rxc import (
+    DEFAULT_X_FACE,
+    DEFAULT_Y_FACE,
+    DEFAULT_Z_FACE,
     ImuMapping,
+    build_auto_mapping,
     build_minimal_rxc,
     checksum_ok,
+    cross,
     decode_imu_channels,
     decode_imu_mapping,
+    detect_mount_up,
     inspect_rxc,
+    level_offset,
     mapping_preview_matrix,
     mappings_match,
+    nearest_face,
+    orientation_basis,
     patch_imu_mapping,
+    perpendicular_faces,
+    remapped_accel_to_case,
+    resolved_faces,
+    transform_vec,
     validate_orientation,
     walk_rxc,
 )
@@ -152,8 +167,9 @@ class ImuRxcTests(unittest.TestCase):
         validate_orientation("FRONT", "TOP", "FLU")
         with self.assertRaises(ValueError):
             validate_orientation("FRONT", "BACK", "FLU")
-        with self.assertRaises(ValueError):
-            validate_orientation("DEFAULT", "TOP", "FLU")
+        # Rexdesk allows mixed DEFAULT + face; treat as identity, not an error.
+        validate_orientation("DEFAULT", "TOP", "FLU")
+        validate_orientation("DEFAULT", "RIGHT", "FLU")
 
     def test_preview_matrix_identity_for_default(self):
         mapping = ImuMapping(
@@ -162,6 +178,37 @@ class ImuRxcTests(unittest.TestCase):
         self.assertEqual(m[0], (1.0, 0.0, 0.0))
         self.assertEqual(m[1], (0.0, 1.0, 0.0))
         self.assertEqual(m[2], (0.0, 0.0, 1.0))
+        # Mixed DEFAULT/RIGHT (seen on devices via Rexdesk) is also identity
+        # until the UI auto-fills the remaining DEFAULT to a concrete face.
+        mixed = ImuMapping(
+            uid=1, x_plus_face="DEFAULT", z_plus_face="RIGHT", frame="FLU")
+        m2 = mapping_preview_matrix(mixed)
+        self.assertEqual(m2, m)
+
+    def test_resolved_faces_default_is_chip(self):
+        mapping = ImuMapping(
+            uid=1, x_plus_face="DEFAULT", z_plus_face="DEFAULT", frame="FLU")
+        self.assertEqual(
+            resolved_faces(mapping),
+            (DEFAULT_X_FACE, DEFAULT_Y_FACE, DEFAULT_Z_FACE),
+        )
+        self.assertEqual(
+            resolved_faces(mapping),
+            ("FRONT", "LEFT", "TOP"),
+        )
+
+    def test_resolved_faces_front_right_matches_basis(self):
+        mapping = ImuMapping(
+            uid=1, x_plus_face="FRONT", z_plus_face="RIGHT", frame="FLU")
+        x, y, z = resolved_faces(mapping)
+        self.assertEqual(x, "FRONT")
+        self.assertEqual(z, "RIGHT")
+        cols = orientation_basis("FRONT", "RIGHT", "FLU")
+        y_from_basis, _ = nearest_face(cols[1])
+        self.assertEqual(y, y_from_basis)
+        # cross(RIGHT, FRONT) = +Z → TOP under FLU
+        self.assertEqual(y, nearest_face(cross((0.0, -1.0, 0.0),
+                                               (1.0, 0.0, 0.0)))[0])
 
     def test_missing_imu_returns_none(self):
         # Config-only synthetic: truncate after config block.
@@ -182,6 +229,143 @@ class ImuRxcTests(unittest.TestCase):
         self.assertEqual(mappings_match(a, b), [])
         mism = mappings_match(a, c)
         self.assertTrue(any("IMUZPlusFace" in m for m in mism))
+
+
+class AutoMountTests(unittest.TestCase):
+    def test_nearest_face_snaps_to_axis(self):
+        self.assertEqual(nearest_face((0.0, 0.0, 1.0))[0], "TOP")
+        self.assertEqual(nearest_face((0.0, 0.0, -1.0))[0], "BOTTOM")
+        self.assertEqual(nearest_face((1.0, 0.0, 0.0))[0], "FRONT")
+        self.assertEqual(nearest_face((-1.0, 0.0, 0.0))[0], "BACK")
+        self.assertEqual(nearest_face((0.0, 1.0, 0.0))[0], "LEFT")
+        self.assertEqual(nearest_face((0.0, -1.0, 0.0))[0], "RIGHT")
+        # Slightly tilted still snaps to the dominant axis, cos < 1.
+        face, cos = nearest_face((0.05, -0.02, 0.998))
+        self.assertEqual(face, "TOP")
+        self.assertLess(cos, 1.0)
+
+    def test_perpendicular_faces_excludes_axis(self):
+        perp = perpendicular_faces("TOP")
+        self.assertEqual(set(perp), {"FRONT", "BACK", "LEFT", "RIGHT"})
+        self.assertNotIn("TOP", perp)
+        self.assertNotIn("BOTTOM", perp)
+
+    def test_detect_mount_up_flat_device(self):
+        det = detect_mount_up((0.0, 0.0, 1.0))
+        self.assertEqual(det.up_face, "TOP")
+        self.assertAlmostEqual(det.up_cos, 1.0, places=6)
+        self.assertEqual(set(det.forward_candidates),
+                         {"FRONT", "BACK", "LEFT", "RIGHT"})
+        self.assertLess(det.tilt_deg, 0.01)
+
+    def test_detect_mount_up_on_its_side(self):
+        # Device standing on its FRONT face: gravity along +X.
+        det = detect_mount_up((0.99, 0.01, 0.02))
+        self.assertEqual(det.up_face, "FRONT")
+        self.assertIn("TOP", det.forward_candidates)
+        self.assertIn("LEFT", det.forward_candidates)
+
+    def _corrected_gravity(self, mapping, accel):
+        """Gravity expressed in the offset-corrected output frame."""
+        mc = mapping_preview_matrix(mapping)          # cols = output in case
+        n = math.sqrt(sum(c * c for c in accel))
+        a = tuple(c / n for c in accel)               # unit, like the sensor
+        return (
+            mc[0][0] * a[0] + mc[1][0] * a[1] + mc[2][0] * a[2],
+            mc[0][1] * a[0] + mc[1][1] * a[1] + mc[2][1] * a[2],
+            mc[0][2] * a[0] + mc[1][2] * a[1] + mc[2][2] * a[2],
+        )
+
+    def test_level_offset_cancels_tilt_flu(self):
+        # TOP up, FRONT forward, but mounted tilted a few degrees each way.
+        accel = (0.06, -0.10, 0.9927)                 # ~ small pitch/roll
+        roll, pitch, yaw = level_offset("FRONT", "TOP", "FLU", accel)
+        self.assertEqual(yaw, 0.0)
+        mapping = ImuMapping(uid=1, x_plus_face="FRONT", z_plus_face="TOP",
+                             frame="FLU", use_manual_offset=True,
+                             roll_offset=roll, pitch_offset=pitch,
+                             yaw_offset=yaw)
+        gx, gy, gz = self._corrected_gravity(mapping, accel)
+        self.assertAlmostEqual(gx, 0.0, places=4)
+        self.assertAlmostEqual(gy, 0.0, places=4)
+        self.assertAlmostEqual(gz, 1.0, places=4)     # +Z up for FLU
+
+    def test_remapped_accel_to_case_undoes_manual_offsets(self):
+        """Live stream is offset-corrected; undo must recover case gravity.
+
+        Without this, auto-detect sees a flat TOP and pushes near-zero offsets
+        that wipe the real residual from the device.
+        """
+        accel_case = (math.sin(math.radians(5.0)), 0.0,
+                      math.cos(math.radians(5.0)))
+        mapping = build_auto_mapping(
+            18, "FRONT", "TOP", "FLU",
+            accel_case=accel_case, use_manual_offset=True)
+        # Device output ≈ level after offsets: invert preview to get stream.
+        preview = mapping_preview_matrix(mapping)
+        inv = tuple(tuple(preview[j][i] for j in range(3)) for i in range(3))
+        stream = transform_vec(inv, accel_case)
+        recovered = remapped_accel_to_case(mapping, stream)
+        for got, want in zip(recovered, accel_case):
+            self.assertAlmostEqual(got, want, places=5)
+        det = detect_mount_up(recovered)
+        self.assertEqual(det.up_face, "TOP")
+        self.assertAlmostEqual(det.tilt_deg, 5.0, places=1)
+
+    def test_level_offset_cancels_tilt_frd(self):
+        # FRD: same physical mount, level output gravity is -Z.
+        accel = (0.06, -0.10, 0.9927)
+        roll, pitch, yaw = level_offset("FRONT", "TOP", "FRD", accel)
+        mapping = ImuMapping(uid=1, x_plus_face="FRONT", z_plus_face="TOP",
+                             frame="FRD", use_manual_offset=True,
+                             roll_offset=roll, pitch_offset=pitch,
+                             yaw_offset=yaw)
+        gx, gy, gz = self._corrected_gravity(mapping, accel)
+        self.assertAlmostEqual(gx, 0.0, places=4)
+        self.assertAlmostEqual(gy, 0.0, places=4)
+        self.assertAlmostEqual(gz, -1.0, places=4)    # -Z up for FRD
+
+    def test_level_offset_zero_when_already_level(self):
+        roll, pitch, yaw = level_offset("FRONT", "TOP", "FLU", (0.0, 0.0, 1.0))
+        self.assertAlmostEqual(roll, 0.0, places=6)
+        self.assertAlmostEqual(pitch, 0.0, places=6)
+        self.assertEqual(yaw, 0.0)
+
+    def test_build_auto_mapping_respects_flags(self):
+        accel = (0.06, -0.10, 0.9927)
+        gyro = (-0.7, 0.2, 0.01)
+        # Boxes unticked: offset/bias stay off and zero even though data given.
+        off = build_auto_mapping(18, "FRONT", "TOP", "FLU", accel_case=accel,
+                                 use_manual_offset=False,
+                                 use_manual_gyro_bias=False, gyro_bias=gyro)
+        self.assertFalse(off.use_manual_offset)
+        self.assertEqual(off.roll_offset, 0.0)
+        self.assertEqual(off.pitch_offset, 0.0)
+        self.assertFalse(off.use_manual_gyro_bias)
+        self.assertEqual(off.gyro_x_bias, 0.0)
+
+        # Boxes ticked: values auto-filled.
+        on = build_auto_mapping(18, "FRONT", "TOP", "FLU", accel_case=accel,
+                                use_manual_offset=True,
+                                use_manual_gyro_bias=True, gyro_bias=gyro)
+        self.assertTrue(on.use_manual_offset)
+        self.assertNotAlmostEqual(on.pitch_offset, 0.0, places=3)
+        self.assertTrue(on.use_manual_gyro_bias)
+        self.assertAlmostEqual(on.gyro_x_bias, -0.7, places=6)
+        self.assertAlmostEqual(on.gyro_y_bias, 0.2, places=6)
+
+    def test_build_auto_mapping_patches_and_verifies(self):
+        # End-to-end: an auto mapping survives the real patch/round-trip.
+        base = build_minimal_rxc()
+        accel = (0.02, 0.03, 0.999)
+        mapping = build_auto_mapping(18, "LEFT", "TOP", "FLU",
+                                     accel_case=accel, use_manual_offset=True)
+        patched, parsed = patch_imu_mapping(base, mapping)
+        self.assertTrue(parsed["checksums_ok"])
+        decoded = parsed["imu"]
+        self.assertEqual(decoded.x_plus_face, "LEFT")
+        self.assertEqual(decoded.z_plus_face, "TOP")
+        self.assertTrue(decoded.use_manual_offset)
 
 
 if __name__ == "__main__":

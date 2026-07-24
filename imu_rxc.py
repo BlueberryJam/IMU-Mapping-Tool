@@ -57,6 +57,12 @@ FACE_VECTORS = {
     "BOTTOM": (0.0, 0.0, -1.0),
 }
 
+# Chip-native enclosure faces when IMUXPlusFace/IMUZPlusFace are DEFAULT
+# (ReXgen 2 IMU: +X ribbed/connector end, +Y left, +Z sticker/top).
+DEFAULT_X_FACE = "FRONT"
+DEFAULT_Y_FACE = "LEFT"
+DEFAULT_Z_FACE = "TOP"
+
 # Absolute offsets within an IMU_CONFIGURATION block (type 44, v1, len >= 39).
 # Faces at +9/+10 and frame at +37 are device-proven. The middle fields fit the
 # remaining 26 bytes exactly as bool + 3 floats + bool + 3 floats.
@@ -316,9 +322,9 @@ def validate_orientation(x_plus: str, z_plus: str, frame: str) -> None:
         raise ValueError("unknown device face")
     if frame not in FRAME_CODES:
         raise ValueError("frame must be FLU or FRD")
+    # Rexdesk allows mixed DEFAULT + a concrete face (e.g. DEFAULT/RIGHT).
+    # Either face DEFAULT means "no axis remap" (identity) — do not reject.
     if x_plus == "DEFAULT" or z_plus == "DEFAULT":
-        if x_plus != z_plus:
-            raise ValueError("DEFAULT must be used for both faces")
         return
     x, z = FACE_VECTORS[x_plus], FACE_VECTORS[z_plus]
     if abs(sum(a * b for a, b in zip(x, z))) > 1e-9:
@@ -337,6 +343,30 @@ def validate_mapping(mapping: ImuMapping) -> None:
     ):
         if not math.isfinite(value):
             raise ValueError(f"{name} must be a finite number")
+
+
+def resolved_faces(mapping: ImuMapping) -> tuple[str, str, str]:
+    """Enclosure faces for remapped +X/+Y/+Z (DEFAULT expands to chip axes).
+
+    Y is never stored on the device; it is derived as cross(Z+, X+) (FRD flips
+    Y and Z). Both-DEFAULT returns the chip-native FRONT/LEFT/TOP triad.
+    Display/helpers only — stored config may still say DEFAULT.
+    """
+    x = mapping.x_plus_face
+    z = mapping.z_plus_face
+    frame = mapping.frame
+    if x == "DEFAULT" and z == "DEFAULT":
+        return DEFAULT_X_FACE, DEFAULT_Y_FACE, DEFAULT_Z_FACE
+    if x == "DEFAULT":
+        x = DEFAULT_X_FACE
+    if z == "DEFAULT":
+        z = DEFAULT_Z_FACE
+    validate_orientation(x, z, frame)
+    y_vec = cross(FACE_VECTORS[z], FACE_VECTORS[x])
+    if frame == "FRD":
+        y_vec = tuple(-v for v in y_vec)
+    y, _ = nearest_face(y_vec)
+    return x, y, z
 
 
 def mappings_match(expected: ImuMapping, actual: ImuMapping,
@@ -376,7 +406,9 @@ def orientation_basis(x_plus: str, z_plus: str,
                       frame: str = "FLU") -> tuple[tuple[float, ...], ...]:
     """Columns of the remapped axes expressed in the device-case frame."""
     validate_orientation(x_plus, z_plus, frame)
-    if x_plus == "DEFAULT":
+    # Mixed DEFAULT (e.g. DEFAULT/RIGHT from Rexdesk) => identity, same as
+    # remapped_accel_to_case: either face DEFAULT turns remapping off.
+    if x_plus == "DEFAULT" or z_plus == "DEFAULT":
         return (
             (1.0, 0.0, 0.0),
             (0.0, 1.0, 0.0),
@@ -444,10 +476,159 @@ def transform_vec(m: tuple[tuple[float, ...], ...],
 def remapped_accel_to_case(mapping: ImuMapping,
                            accel: tuple[float, float, float]
                            ) -> tuple[float, float, float]:
-    """Convert a remapped accelerometer sample into enclosure/case coordinates."""
-    if mapping.x_plus_face == "DEFAULT":
-        return accel
-    return transform_vec(remapped_to_case_matrix(mapping), accel)
+    """Convert a live USB accelerometer sample into enclosure/case coordinates.
+
+    The logger streams in its *output* frame: face remapping plus any enabled
+    manual offsets. Undo both (via mapping_preview_matrix) so detect_mount_up
+    and mesh pose see case gravity. DEFAULT faces with offsets off leave the
+    sample unchanged (identity preview).
+    """
+    return transform_vec(mapping_preview_matrix(mapping), accel)
+
+
+# --------------------------------------------------------------- auto-mount
+# Detect the axis remap from how the device physically sits in a vehicle.
+#
+# A PARKED vehicle gives the IMU exactly one reference: gravity. That fixes the
+# UP direction (hence the Z Plus Face) but says nothing about which way is
+# FORWARD -- two devices lying flat but rotated 90 deg read identical gravity.
+# So detect_mount_up() resolves the up face from gravity alone, and the caller
+# supplies the forward face (the user picks it). See viewer.py auto-detect flow.
+
+FACE_OPPOSITE = {
+    "FRONT": "BACK", "BACK": "FRONT",
+    "LEFT": "RIGHT", "RIGHT": "LEFT",
+    "TOP": "BOTTOM", "BOTTOM": "TOP",
+}
+
+
+def _vec_normalize(v: tuple[float, float, float]) -> tuple[float, float, float]:
+    n = math.sqrt(sum(c * c for c in v))
+    if n < 1e-12:
+        return v
+    return tuple(c / n for c in v)
+
+
+def nearest_face(vec: tuple[float, float, float]) -> tuple[str, float]:
+    """Enclosure face whose axis best matches `vec` (device-case frame).
+
+    Returns (face_name, cosine). cosine == 1.0 is a perfect match; lower means
+    the device is mounted tilted off that face by acos(cosine) degrees.
+    """
+    u = _vec_normalize(vec)
+    best_face, best_dot = "TOP", -2.0
+    for face, fv in FACE_VECTORS.items():
+        d = sum(a * b for a, b in zip(u, fv))
+        if d > best_dot:
+            best_face, best_dot = face, d
+    return best_face, best_dot
+
+
+def perpendicular_faces(face: str) -> list[str]:
+    """The four faces at right angles to `face` -- its axis and the opposite
+    removed. These are the valid forward-face choices once up is known."""
+    drop = {face, FACE_OPPOSITE.get(face)}
+    return [f for f in FACE_VECTORS if f not in drop]
+
+
+@dataclass(frozen=True)
+class MountDetection:
+    """Result of reading a parked device's gravity vector."""
+    up_face: str
+    up_cos: float                       # 1.0 = perfectly seated on that face
+    gravity_case: tuple[float, float, float]
+    forward_candidates: list[str]
+
+    @property
+    def tilt_deg(self) -> float:
+        """How far the up face is tilted from true vertical, in degrees."""
+        return math.degrees(math.acos(max(-1.0, min(1.0, self.up_cos))))
+
+
+def detect_mount_up(accel_case: tuple[float, float, float]) -> MountDetection:
+    """Resolve the UP face from a stationary accelerometer sample (in g).
+
+    At rest the accelerometer reads +1 g along the up axis (specific force
+    opposes gravity), so the normalised sample points at the up face directly.
+    """
+    up_face, up_cos = nearest_face(accel_case)
+    return MountDetection(
+        up_face=up_face,
+        up_cos=up_cos,
+        gravity_case=_vec_normalize(accel_case),
+        forward_candidates=perpendicular_faces(up_face),
+    )
+
+
+def level_offset(x_plus_face: str, z_plus_face: str, frame: str,
+                 accel_case: tuple[float, float, float]
+                 ) -> tuple[float, float, float]:
+    """Residual (roll, pitch, yaw) offsets in degrees to make the remapped
+    frame read level, given the real (tilted) mounting.
+
+    Snapping to whole faces ignores the few degrees of slop in a real mount.
+    This finds the roll/pitch that cancel that leftover tilt so a parked, level
+    vehicle reads pitch=roll=0 after the remap. Yaw is unobservable from gravity
+    (no heading reference) and is always 0.
+
+    NOTE: sign convention matches mapping_preview_matrix() -- verified there in
+    tests (level_offset then re-level reads flat). Confirm against a live device
+    before trusting the absolute sign the firmware expects.
+    """
+    tmp = ImuMapping(uid=0, x_plus_face=x_plus_face, z_plus_face=z_plus_face,
+                     frame=frame)
+    m = remapped_to_case_matrix(tmp)            # cols = output axes in case
+    a = _vec_normalize(accel_case)
+    # case -> output components: g_out = M^T @ a
+    gx = m[0][0] * a[0] + m[1][0] * a[1] + m[2][0] * a[2]
+    gy = m[0][1] * a[0] + m[1][1] * a[1] + m[2][1] * a[2]
+    gz = m[0][2] * a[0] + m[1][2] * a[1] + m[2][2] * a[2]
+    # Level output gravity is +Z for FLU, -Z for FRD (accel reads +1 g up).
+    s = 1.0 if frame == "FLU" else -1.0
+    roll = math.asin(max(-1.0, min(1.0, -s * gy)))
+    pitch = math.atan2(s * gx, s * gz)
+    return (math.degrees(roll), math.degrees(pitch), 0.0)
+
+
+def build_auto_mapping(uid: int, forward_face: str, up_face: str, frame: str,
+                       *,
+                       accel_case: tuple[float, float, float] | None = None,
+                       use_manual_offset: bool = False,
+                       use_manual_gyro_bias: bool = False,
+                       gyro_bias: tuple[float, float, float] | None = None,
+                       ) -> ImuMapping:
+    """Assemble an ImuMapping from a detected mount.
+
+    X Plus Face is the forward face, Z Plus Face is the up face (true for both
+    FLU and FRD -- the frame flip is applied downstream in orientation_basis).
+
+    Manual offset and gyro bias are ONLY computed when their flags are set, so
+    an unticked box leaves those fields off/zero, exactly as the untouched
+    device had them. `gyro_bias` is the stationary gyro mean (deg/s).
+    """
+    roll = pitch = yaw = 0.0
+    if use_manual_offset and accel_case is not None:
+        roll, pitch, yaw = level_offset(forward_face, up_face, frame,
+                                        accel_case)
+    gx = gy = gz = 0.0
+    if use_manual_gyro_bias and gyro_bias is not None:
+        gx, gy, gz = gyro_bias
+    mapping = ImuMapping(
+        uid=uid,
+        x_plus_face=forward_face,
+        z_plus_face=up_face,
+        frame=frame,
+        use_manual_offset=use_manual_offset,
+        roll_offset=roll,
+        pitch_offset=pitch,
+        yaw_offset=yaw,
+        use_manual_gyro_bias=use_manual_gyro_bias,
+        gyro_x_bias=gx,
+        gyro_y_bias=gy,
+        gyro_z_bias=gz,
+    )
+    validate_mapping(mapping)
+    return mapping
 
 
 def mapping_preview_matrix(mapping: ImuMapping) -> tuple[tuple[float, ...], ...]:

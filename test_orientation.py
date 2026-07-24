@@ -585,6 +585,21 @@ class Camera(unittest.TestCase):
         self.assertEqual(first, renderer.canvas.lines)
 
 
+class GridPlane(unittest.TestCase):
+    """Grid must cut through the model origin, not float under the body."""
+
+    def test_grid_z_is_origin_plane(self):
+        self.assertEqual(m.Renderer.GRID_Z, 0.0)
+
+    @unittest.skipUnless(_GL_AVAILABLE, "PyOpenGL not installed")
+    def test_gl_grid_uses_origin_plane(self):
+        import inspect
+        source = inspect.getsource(gl_render.GLView._draw_grid)
+        self.assertIn("z = 0.0", source)
+        self.assertNotIn("floor_z", source)
+        self.assertNotIn("model_size", source)
+
+
 class AttitudeResolution(unittest.TestCase):
     """Device pitch/roll must not be confused with the gyro triple."""
 

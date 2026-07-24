@@ -127,20 +127,25 @@ def remembered_model(serial: str) -> Model | None:
     return _models_by_key().get(key) if key else None
 
 
-def save_model_override(serial: str, model: Model) -> None:
-    """Persist that `serial` should use `model` next time it is plugged in."""
+def save_model_override(serial: str, model: Model) -> bool:
+    """Persist that `serial` should use `model` next time it is plugged in.
+
+    Returns True when the override is already stored or was written. False if
+    the serial/model is invalid or the sidecar JSON could not be written.
+    """
     if not serial or model is UNKNOWN:
-        return
+        return False
     overrides = load_model_overrides()
     if overrides.get(serial) == model.key:
-        return
+        return True
     overrides[serial] = model.key
     try:
         with open(OVERRIDES_PATH, "w", encoding="utf-8") as fh:
             json.dump(overrides, fh, indent=2, sort_keys=True)
             fh.write("\n")
     except OSError:
-        pass
+        return False
+    return True
 
 
 def apply_remembered_model(ident: Identity) -> Identity:

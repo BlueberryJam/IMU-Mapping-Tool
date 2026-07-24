@@ -39,10 +39,13 @@ import mesh3d
 from config_io import ConfigIO, ConfigIOError
 from device_ident import (AIR, REXGEN2, IdentReader, Identity, find_dll,
                           save_model_override)
-from imu_rxc import (FACE_CODES, FRAME_CODES, ImuChannels, ImuMapping,
-                     decode_imu_channels, decode_imu_mapping,
+from imu_rxc import (DEFAULT_X_FACE, DEFAULT_Y_FACE, DEFAULT_Z_FACE,
+                     FACE_CODES, FRAME_CODES, ImuChannels, ImuMapping,
+                     build_auto_mapping, decode_imu_channels,
+                     decode_imu_mapping, detect_mount_up,
                      mapping_preview_matrix, mappings_match, patch_imu_mapping,
-                     remapped_accel_to_case, transform_vec, validate_mapping)
+                     remapped_accel_to_case, resolved_faces, transform_vec,
+                     validate_mapping)
 from live_imu import (ChannelStats, LiveSession, name_channels,
                       resolve_attitude, resolve_axes, yaw_uid_from_names)
 
@@ -69,19 +72,17 @@ MODEL_SEARCH = (
     os.path.join(os.path.expanduser("~"), "Downloads"),
 )
 
-# Per-model orientation correction, degrees about X, Y, Z, applied to the mesh
-# at load. Use when an export's axes do not line up with the IMU frame
-# (+X along the body toward the connector, +Y across, +Z out of the top face).
-# Dial a value in live with the arrow keys, then record it here.
+# Per-model orientation correction, degrees about X, Y, Z. Use when an export's
+# axes do not line up with the IMU frame (+X along the body toward the
+# connector, +Y across, +Z out of the top face). Dial a value in live with the
+# arrow keys, then record it here.
 MODEL_ROTATION = {
     # HARDWARE DIFFERENCE, not a modelling artefact: the IMU chip is mounted
     # on the AIR's PCB rotated -90 deg about Z relative to the ReXgen 2's.
-    # The enclosure mesh is turned to match, so the +X/+Y/+Z arrows (drawn in
-    # the SENSOR frame) show where the sensor axes actually sit relative to
-    # the physical case.
-    #
-    # MESH ONLY: this rotates the picture, never the measurements. Reported
-    # pitch/roll/yaw stay exactly as the device sends them.
+    # Applied to the enclosure mesh at load AND to live accel when converting
+    # into the mesh body frame after a config pull, so the picture and the
+    # gravity vector stay in the same chip-aligned frame. Reported pitch /
+    # roll / yaw channel values themselves are unchanged.
     #
     # AIR Accel X/Y/Z is the dedicated ICM-20600. Bench flat (logo up) reads
     # Z~+1, matching Nithin's ICM figure (+Z out of the logo face; -Y toward
@@ -629,6 +630,7 @@ class ViewerApp:
         self.show_grid = True
         self.show_arcs = True
         self.show_ublox_axes = False   # AIR only; dotted Ublox triad
+        self.show_nav_cube = True      # labelled orientation cube (corner)
         self.sample_count = 0
 
         # Active RXC + IMU remapping (pulled from the logger; only this block
@@ -642,6 +644,8 @@ class ViewerApp:
         self._rxc_channels: ImuChannels | None = None
         self._imu_dirty = False
         self._imu_busy = False
+        # Live state shared between the auto-detect dialog and its preview.
+        self._auto_ctx: dict | None = None
 
         # After a config push the logger often needs many seconds before USB
         # live frames return. Suppress quiet-watch re-identify until then.
@@ -743,7 +747,12 @@ class ViewerApp:
         self.ident.model = model
         self.ident.model_is_guess = not manual
         if manual:
-            save_model_override(self.ident.serial, model)
+            if not save_model_override(self.ident.serial, model):
+                log.warning("could not write device_type_overrides.json for %s",
+                            self.ident.serial or "?")
+                self.status.configure(
+                    text="device type applied, but override file could not be saved",
+                    fg=WARN)
         if getattr(self, "model_var", None) is not None:
             self.model_var.set(model.name)
 
@@ -1146,6 +1155,23 @@ class ViewerApp:
             self._bind_combo_wheel(combo)
             self._imu_face_combos.append(combo)
 
+        # Y is derived (cross Z×X); Rexdesk has no Y Plus Face field.
+        y_cell = tk.Frame(row1, bg=BG)
+        y_cell.grid(row=0, column=3, padx=(0, 10), sticky="w")
+        tk.Label(y_cell, text="IMU Y Plus Face", bg=BG, fg=MUTED,
+                 font=F_TINY).pack(anchor="w")
+        self.imu_y_lbl = tk.Label(y_cell, text=DEFAULT_Y_FACE, bg=PANEL, fg=FG,
+                                  font=M_TINY, width=10, anchor="w",
+                                  padx=4, pady=2)
+        self.imu_y_lbl.pack(anchor="w", pady=(2, 0))
+
+        tk.Label(
+            parent,
+            text=(f"DEFAULT = chip axes (mapping not applied): "
+                  f"X {DEFAULT_X_FACE} · Y {DEFAULT_Y_FACE} · Z {DEFAULT_Z_FACE}"),
+            bg=BG, fg=MUTED, font=F_TINY, justify="left",
+        ).pack(anchor="w", padx=14, pady=(0, 4))
+
         # Manual offsets
         self.imu_use_offset = tk.BooleanVar(value=False)
         off_chk = ttk.Checkbutton(
@@ -1208,6 +1234,15 @@ class ViewerApp:
             spin.bind("<Return>", self._on_imu_ui_changed)
             self._imu_bias_spins.append(spin)
 
+        # Auto-detect the remap from how the device is physically mounted.
+        # Gravity fixes the up face; the user picks forward in the dialog.
+        auto = tk.Frame(parent, bg=BG)
+        auto.pack(anchor="w", padx=14, pady=(10, 0), fill="x")
+        self.imu_auto_btn = ttk.Button(
+            auto, text="Auto-detect mounting…",
+            command=self._auto_detect_mounting, state="disabled")
+        self.imu_auto_btn.pack(side="left")
+
         actions = tk.Frame(parent, bg=BG)
         actions.pack(anchor="w", padx=14, pady=(8, 4), fill="x")
         self.imu_pull_btn = ttk.Button(actions, text="Pull from logger",
@@ -1240,11 +1275,14 @@ class ViewerApp:
         combo_state = "readonly" if enabled else "disabled"
         for combo in getattr(self, "_imu_face_combos", ()):
             combo.configure(state=combo_state)
+        ready = enabled and self._imu_mapping is not None and not self._imu_busy
         if hasattr(self, "imu_send_btn"):
-            if enabled and self._imu_mapping is not None and not self._imu_busy:
-                self.imu_send_btn.configure(state="normal")
-            else:
-                self.imu_send_btn.configure(state="disabled")
+            self.imu_send_btn.configure(state="normal" if ready else "disabled")
+        # Auto-detect needs a pulled config to patch and a live stream for
+        # gravity; the same "mapping present, not busy" gate as Send.
+        if hasattr(self, "imu_auto_btn"):
+            self.imu_auto_btn.configure(
+                state="normal" if ready and self.device_ready else "disabled")
         self._on_imu_offset_toggle()
         self._on_imu_bias_toggle()
 
@@ -1286,12 +1324,43 @@ class ViewerApp:
             gyro_z_bias=self._parse_float(self.imu_gz_var),
         )
 
+    def _update_y_face_label(self, mapping: ImuMapping | None = None) -> None:
+        """Refresh the read-only Y face: DEFAULT when remap off, else derived."""
+        lbl = getattr(self, "imu_y_lbl", None)
+        if lbl is None:
+            return
+        if mapping is None:
+            mapping = self._mapping_from_ui()
+        if mapping is None:
+            lbl.configure(text="—")
+            return
+        if (mapping.x_plus_face == "DEFAULT"
+                or mapping.z_plus_face == "DEFAULT"):
+            # Remap inactive — keep DEFAULT visible, do not invent a face.
+            lbl.configure(text="DEFAULT")
+            return
+        try:
+            _x, y, _z = resolved_faces(mapping)
+            lbl.configure(text=y)
+        except ValueError:
+            lbl.configure(text="—")
+
+    def _default_mapping_note(self, mapping: ImuMapping) -> str | None:
+        """Status note when DEFAULT means remapping is not applied."""
+        if (mapping.x_plus_face == "DEFAULT"
+                or mapping.z_plus_face == "DEFAULT"):
+            return ("DEFAULT present — mapping not applied "
+                    f"(chip {DEFAULT_X_FACE}/{DEFAULT_Y_FACE}/{DEFAULT_Z_FACE})")
+        return None
+
     def _apply_mapping_to_ui(self, mapping: ImuMapping | None) -> None:
         if mapping is None:
             self.imu_status_lbl.configure(
                 text="no IMU_CONFIGURATION on device", fg=WARN)
             self.imu_send_btn.configure(state="disabled")
             self.imu_dirty_lbl.configure(text="")
+            if getattr(self, "imu_y_lbl", None) is not None:
+                self.imu_y_lbl.configure(text="—")
             return
         self._imu_suppress = True
         try:
@@ -1308,7 +1377,10 @@ class ViewerApp:
             self.imu_gz_var.set(f"{mapping.gyro_z_bias:.3f}")
             self._imu_dirty = False
             self.imu_dirty_lbl.configure(text="")
-            self.imu_status_lbl.configure(text="", fg=MUTED)
+            self._update_y_face_label(mapping)
+            note = self._default_mapping_note(mapping)
+            self.imu_status_lbl.configure(
+                text=note or "", fg=WARN if note else MUTED)
             self._set_imu_controls_enabled(True)
         finally:
             self._imu_suppress = False
@@ -1323,13 +1395,22 @@ class ViewerApp:
             return
         try:
             validate_mapping(edited)
-            self.imu_status_lbl.configure(
-                text=(f"preview  {edited.x_plus_face}/{edited.z_plus_face}/"
-                      f"{edited.frame}"),
-                fg=FG)
+            note = self._default_mapping_note(edited)
+            if note is not None:
+                self.imu_status_lbl.configure(text=note, fg=WARN)
+                self._update_y_face_label(edited)
+            else:
+                _rx, ry, _rz = resolved_faces(edited)
+                self.imu_status_lbl.configure(
+                    text=(f"preview  {edited.x_plus_face}/"
+                          f"{edited.z_plus_face}/{edited.frame}  "
+                          f"(Y={ry})"),
+                    fg=FG)
+                self.imu_y_lbl.configure(text=ry)
         except ValueError as exc:
             self.imu_status_lbl.configure(text=str(exc), fg=BAD)
             self.imu_send_btn.configure(state="disabled")
+            self._update_y_face_label(edited)
             return
         self._imu_mapping = edited
         self._imu_dirty = True
@@ -1348,17 +1429,21 @@ class ViewerApp:
         self.imu_status_lbl.configure(text="pulling config...", fg=WARN)
         self.imu_pull_btn.configure(state="disabled")
         self.imu_send_btn.configure(state="disabled")
+        self.imu_auto_btn.configure(state="disabled")
         self.root.update_idletasks()
 
         was_streaming = self._poller_alive()
         if was_streaming:
             self.poller.stop()
-        self.root.after(300, lambda: self._finish_pull_imu(was_streaming))
+        self.root.after(300, lambda: self._finish_pull_imu(was_streaming, 0))
 
-    def _finish_pull_imu(self, restart_stream: bool) -> None:
+    def _finish_pull_imu(self, restart_stream: bool, tries: int = 0) -> None:
         if self._poller_alive():
-            self.root.after(100, lambda: self._finish_pull_imu(restart_stream))
-            return
+            if tries < 20:
+                self.root.after(
+                    100, lambda: self._finish_pull_imu(restart_stream, tries + 1))
+                return
+            log.warning("poller still alive after stop - pulling anyway")
         try:
             io = ConfigIO(dll_path=self.dll_path)
             path = io.pull()
@@ -1390,16 +1475,37 @@ class ViewerApp:
             else:
                 log.warning("pulled RXC has no ACCELEROMETER XYZ producers "
                             "- falling back to live inference")
-            self._redraw_static()
+            try:
+                self._redraw_static()
+            except Exception:                         # noqa: BLE001
+                # Mapping is already applied; a preview failure must not
+                # disable face controls or look like a failed USB pull.
+                log.exception("preview redraw after IMU pull failed")
+            else:
+                if mapping is not None:
+                    # Keep the DEFAULT "mapping not applied" note from
+                    # _apply_mapping_to_ui; only replace status when remapping
+                    # is actually active.
+                    note = self._default_mapping_note(mapping)
+                    if note is None:
+                        self.imu_status_lbl.configure(
+                            text=f"pulled  {mapping.summary()}", fg=GOOD)
+                    self._set_imu_controls_enabled(True)
         except Exception as exc:                      # noqa: BLE001
             log.exception("IMU config pull failed")
             self.imu_status_lbl.configure(text=str(exc), fg=BAD)
-            self._set_imu_controls_enabled(False)
+            # Keep editing enabled if a mapping did land before the failure.
+            if self._imu_mapping is None:
+                self._set_imu_controls_enabled(False)
+            else:
+                self._set_imu_controls_enabled(True)
         finally:
             self._imu_busy = False
             self.imu_pull_btn.configure(state="normal")
             if self._imu_mapping is not None:
                 self.imu_send_btn.configure(state="normal")
+                if self.device_ready:
+                    self.imu_auto_btn.configure(state="normal")
             if restart_stream and self.device_ready:
                 self._stream_grace_until = time.monotonic() + 20.0
                 self.root.after(800, self._restart_live_after_config)
@@ -1424,6 +1530,7 @@ class ViewerApp:
         self.imu_status_lbl.configure(text="sending mapping...", fg=WARN)
         self.imu_pull_btn.configure(state="disabled")
         self.imu_send_btn.configure(state="disabled")
+        self.imu_auto_btn.configure(state="disabled")
         self.root.update_idletasks()
 
         # Stop live stream so the USB handle is free for DPReconfigureFile.
@@ -1431,7 +1538,8 @@ class ViewerApp:
         if was_streaming:
             self.poller.stop()
         # Longer settle than pull — push is pickier about a quiet USB handle.
-        self.root.after(700, lambda: self._finish_send_imu(edited, was_streaming))
+        self.root.after(
+            700, lambda: self._finish_send_imu(edited, was_streaming, 0))
 
     def _poller_alive(self) -> bool:
         try:
@@ -1439,11 +1547,14 @@ class ViewerApp:
         except RuntimeError:
             return False
 
-    def _finish_send_imu(self, edited: ImuMapping, restart_stream: bool) -> None:
+    def _finish_send_imu(self, edited: ImuMapping, restart_stream: bool,
+                         tries: int = 0) -> None:
         if self._poller_alive():
-            self.root.after(150, lambda: self._finish_send_imu(
-                edited, restart_stream))
-            return
+            if tries < 20:
+                self.root.after(150, lambda: self._finish_send_imu(
+                    edited, restart_stream, tries + 1))
+                return
+            log.warning("poller still alive after stop - sending anyway")
 
         push_path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "_push_mapping.rxc")
@@ -1581,10 +1692,458 @@ class ViewerApp:
             self.imu_pull_btn.configure(state="normal")
             if self._imu_mapping is not None:
                 self.imu_send_btn.configure(state="normal")
+                if self.device_ready:
+                    self.imu_auto_btn.configure(state="normal")
             if restart_stream and self.device_ready:
                 # Delay restart so DPReconfigureFile can fully settle.
                 self._stream_grace_until = time.monotonic() + 20.0
                 self.root.after(1500, self._restart_live_after_config)
+
+    # --------------------------------------------------- auto-detect mounting
+
+    def _current_accel_means(self) -> tuple[float, float, float] | None:
+        """Mean accel per axis (g) in the enclosure/case frame.
+
+        Live USB samples are in the logger's remapped frame once a face map is
+        on the device. Convert back to case so detect_mount_up / face names
+        match the mesh and nav cube (which also pose in case frame).
+        """
+        if not self.axes:
+            return None
+        if not all(u in self.stats and self.stats[u].count >= 10
+                   for u in self.axes):
+            return None
+        stream = tuple(self.stats[u].mean for u in self.axes)
+        return self._accel_for_mesh(stream)
+
+    def _current_gyro_means(self) -> tuple[float, float, float] | None:
+        """Mean gyro per axis (deg/s) from the pulled RXC's gyro UIDs, or None
+        if the stream carries no gyro triple."""
+        gyro = self._rxc_channels.gyro if self._rxc_channels else None
+        if not gyro or not all(u in self.stats for u in gyro):
+            return None
+        return tuple(self.stats[u].mean for u in gyro)
+
+    def _auto_detect_mounting(self) -> None:
+        """Read the parked device's gravity and open the confirm dialog.
+
+        Gravity fixes the UP face; the user chooses FORWARD in the dialog, and
+        nothing is written until they press Apply.
+        """
+        if self._imu_busy:
+            return
+        if not self.device_ready:
+            self.imu_status_lbl.configure(text="no device", fg=WARN)
+            return
+        if self._imu_mapping is None or self._pulled_rxc is None:
+            self.imu_status_lbl.configure(
+                text="pull a config before auto-detect", fg=WARN)
+            return
+        accel = self._current_accel_means()
+        if accel is None:
+            self.imu_status_lbl.configure(
+                text="no live accelerometer yet - wait for the stream", fg=WARN)
+            return
+        gyro = self._current_gyro_means()
+        mag = math.sqrt(sum(c * c for c in accel))
+        det = detect_mount_up(accel)
+        log.info("auto-detect: up=%s tilt=%.1f mag=%.3f gyro=%s",
+                 det.up_face, det.tilt_deg, mag, gyro)
+        self._open_auto_detect_dialog(det, accel, mag, gyro)
+
+    def _recent_spread(self, uids, *, last_n: int | None = 50) -> float | None:
+        """Largest peak-to-peak swing across `uids` over the recent window.
+
+        A steady signal barely moves; motion shows up as spread. This is what
+        tells "still" from "moving" -- NOT the absolute reading, since a
+        stationary MEMS gyro sits at its bias (often several °/s) and a
+        stationary accel channel sits at whatever gravity component it sees.
+
+        `last_n` limits the check to the freshest samples so a jostle while
+        mounting does not keep the warning alive for the whole 200-sample
+        history (~2 s). None = use the full recent buffer.
+        """
+        spreads = []
+        for u in uids:
+            if u not in self.stats or len(self.stats[u].recent) < 5:
+                continue
+            recent = self.stats[u].recent
+            window = recent if last_n is None else recent[-last_n:]
+            if len(window) < 5:
+                continue
+            spreads.append(max(window) - min(window))
+        return max(spreads) if spreads else None
+
+    def _auto_detect_warnings(self, det, mag, gyro,
+                              *, use_bias: bool = False) -> list[str]:
+        msgs: list[str] = []
+        if not 0.85 <= mag <= 1.15:
+            msgs.append(f"gravity is {mag:.2f} g, not ~1.0 - make sure the "
+                        "device is still before applying.")
+        # Motion = the samples are CHANGING, seen as accel spread. The gyro's
+        # non-zero rest value is bias (what gyro-bias comp captures), not
+        # movement, so it must never trigger a "moving" warning.
+        # Use ~0.5 s of freshest samples so waiting with the dialog open works.
+        accel_pp = self._recent_spread(self.axes, last_n=50) if self.axes else None
+        if accel_pp is not None and accel_pp > 0.12:
+            msgs.append(f"accelerometer is swinging ±{accel_pp / 2:.02f} g "
+                        "- something is moving; let it settle before applying.")
+        if det.tilt_deg > 35.0:
+            msgs.append(f"the up face is {det.tilt_deg:.0f}° off vertical "
+                        "- park on level ground so up is unambiguous.")
+        # Gyro bias capture: a stationary MEMS often sits at several deg/s
+        # (bias itself — seen ~7–10 on the bench). Reject motion via sample
+        # *spread*, not mean magnitude. Only treat a huge mean as "spinning".
+        if use_bias and gyro is not None:
+            gyro_uids = (self._rxc_channels.gyro
+                         if self._rxc_channels is not None else None)
+            gyro_pp = (self._recent_spread(gyro_uids, last_n=50)
+                       if gyro_uids else None)
+            if gyro_pp is not None and gyro_pp > 8.0:
+                msgs.append(
+                    f"gyro is swinging ±{gyro_pp / 2:.1f} deg/s "
+                    "- wait until it settles before writing bias.")
+            else:
+                gmag = math.sqrt(sum(c * c for c in gyro))
+                if gmag > 80.0:
+                    msgs.append(
+                        f"gyro mean is {gmag:.0f} deg/s - device looks like "
+                        "it is spinning; untick gyro bias or hold still.")
+        return msgs
+
+    def _open_auto_detect_dialog(self, det, accel, mag, gyro) -> None:
+        frame = self.imu_frame_var.get()
+        use_offset = bool(self.imu_use_offset.get())
+        use_bias = bool(self.imu_use_bias.get())
+        uid = self._imu_mapping.uid
+
+        win = tk.Toplevel(self.root)
+        win.title("Auto-detect mounting")
+        win.configure(bg=BG)
+        win.transient(self.root)
+        win.resizable(False, False)
+        pad = 16
+
+        tk.Label(win, text="DETECTED FROM GRAVITY", bg=BG, fg=MUTED,
+                 font=F_TINY_B).pack(anchor="w", padx=pad, pady=(pad, 2))
+        up_lbl = tk.Label(win, text=f"UP face:  {det.up_face}", bg=BG,
+                          fg=self.accent, font=F_HEAD)
+        up_lbl.pack(anchor="w", padx=pad)
+        gravity_lbl = tk.Label(
+            win,
+            text=(f"tilt {det.tilt_deg:.1f}° off vertical    "
+                  f"gravity {mag:.2f} g"),
+            bg=BG, fg=MUTED, font=F_TINY)
+        gravity_lbl.pack(anchor="w", padx=pad)
+
+        warn_frame = tk.Frame(win, bg=BG)
+        warn_frame.pack(anchor="w", fill="x", padx=pad)
+
+        tk.Label(win, text="WHICH FACE POINTS FORWARD?", bg=BG, fg=MUTED,
+                 font=F_TINY_B).pack(anchor="w", padx=pad, pady=(14, 2))
+        tk.Label(win, text="(the vehicle's direction of travel)", bg=BG,
+                 fg=MUTED, font=F_TINY).pack(anchor="w", padx=pad)
+
+        current = self._imu_mapping.x_plus_face
+        default_fwd = (current if current in det.forward_candidates
+                       else det.forward_candidates[0])
+        fwd_var = tk.StringVar(value=default_fwd)
+        radios = tk.Frame(win, bg=BG)
+        radios.pack(anchor="w", padx=pad, pady=(4, 0))
+        for face in det.forward_candidates:
+            tk.Radiobutton(
+                radios, text=face, value=face, variable=fwd_var,
+                command=lambda: self._refresh_auto_preview(),
+                bg=BG, fg=FG, selectcolor=PANEL, activebackground=BG,
+                activeforeground=FG, font=F_LABEL, anchor="w",
+                highlightthickness=0, bd=0).pack(side="left", padx=(0, 10))
+
+        # Same flags as ReXdesk / the side panel — toggled here so Apply does
+        # not depend on remembering to tick them on the main form first.
+        tk.Label(win, text="OPTIONAL COMPENSATION", bg=BG, fg=MUTED,
+                 font=F_TINY_B).pack(anchor="w", padx=pad, pady=(14, 2))
+        offset_var = tk.BooleanVar(value=use_offset)
+        bias_var = tk.BooleanVar(value=use_bias)
+        ttk.Checkbutton(
+            win, text="Use Manual Offset",
+            variable=offset_var,
+            command=lambda: self._on_auto_flag_toggle(),
+        ).pack(anchor="w", padx=pad, pady=(2, 0))
+        tk.Label(win, text="auto-level residual tilt into roll/pitch offsets",
+                 bg=BG, fg=MUTED, font=F_TINY).pack(anchor="w", padx=pad + 20)
+        ttk.Checkbutton(
+            win, text="Use Manual Gyro Bias Compensation",
+            variable=bias_var,
+            command=lambda: self._on_auto_flag_toggle(),
+        ).pack(anchor="w", padx=pad, pady=(8, 0))
+        tk.Label(win, text="write the stationary gyro mean as bias (zero drift)",
+                 bg=BG, fg=MUTED, font=F_TINY).pack(anchor="w", padx=pad + 20)
+
+        tk.Label(win, text="RESULT", bg=BG, fg=MUTED,
+                 font=F_TINY_B).pack(anchor="w", padx=pad, pady=(14, 2))
+        preview_lbl = tk.Label(win, text="", bg=PANEL, fg=FG, font=M_TINY,
+                               justify="left", anchor="w", padx=10, pady=8)
+        preview_lbl.pack(fill="x", padx=pad)
+
+        # Closure state the preview and Apply share. Live poll refreshes
+        # accel/gyro/up so waiting with the dialog open clears settle warnings.
+        self._auto_ctx = {
+            "det": det, "accel": accel, "gyro": gyro, "frame": frame,
+            "uid": uid, "use_offset": use_offset, "use_bias": use_bias,
+            "offset_var": offset_var, "bias_var": bias_var,
+            "fwd_var": fwd_var, "preview_lbl": preview_lbl, "mapping": None,
+            "win": win, "up_lbl": up_lbl, "gravity_lbl": gravity_lbl,
+            "warn_frame": warn_frame, "radios": radios, "poll_after": None,
+        }
+        self._refresh_auto_warnings()
+        self._refresh_auto_preview()
+        self._schedule_auto_detect_poll()
+
+        btns = tk.Frame(win, bg=BG)
+        btns.pack(fill="x", padx=pad, pady=(14, pad))
+
+        def on_cancel(_event=None):
+            self._cancel_auto_detect_poll()
+            self._auto_ctx = None
+            try:
+                win.grab_release()
+            except tk.TclError:
+                pass
+            win.destroy()
+
+        def on_apply():
+            ctx = self._auto_ctx
+            # Prefer the freshest settled reading for offsets/bias.
+            if ctx is not None:
+                self._refresh_auto_detect_sample(rebuild_radios=False)
+                self._refresh_auto_preview()
+            mapping = ctx.get("mapping") if ctx else None
+            warnings = []
+            if ctx is not None:
+                mag_now = math.sqrt(sum(c * c for c in ctx["accel"]))
+                warnings = self._auto_detect_warnings(
+                    ctx["det"], mag_now, ctx["gyro"],
+                    use_bias=bool(ctx.get("use_bias")))
+            if warnings:
+                self._refresh_auto_warnings()
+                return
+            self._cancel_auto_detect_poll()
+            self._auto_ctx = None
+            try:
+                win.grab_release()
+            except tk.TclError:
+                pass
+            win.destroy()
+            if mapping is not None:
+                self._apply_auto_mapping(mapping)
+
+        ttk.Button(btns, text="Apply to device", command=on_apply).pack(
+            side="right")
+        ttk.Button(btns, text="Cancel", command=on_cancel).pack(
+            side="right", padx=(0, 8))
+        win.protocol("WM_DELETE_WINDOW", on_cancel)
+        win.bind("<Escape>", on_cancel)
+
+        # Modal: centre on the parent and take the grab once it is mapped.
+        win.update_idletasks()
+        px = self.root.winfo_rootx() + (self.root.winfo_width()
+                                        - win.winfo_width()) // 2
+        py = self.root.winfo_rooty() + 80
+        win.geometry(f"+{max(px, 0)}+{max(py, 0)}")
+        win.grab_set()
+        win.focus_set()
+
+    def _dismiss_auto_detect(self, reason: str | None = None) -> None:
+        """Close the auto-detect dialog if open (hot-swap / teardown)."""
+        ctx = self._auto_ctx
+        if not ctx:
+            return
+        self._cancel_auto_detect_poll()
+        win = ctx.get("win")
+        self._auto_ctx = None
+        if win is not None:
+            try:
+                win.grab_release()
+            except tk.TclError:
+                pass
+            try:
+                if win.winfo_exists():
+                    win.destroy()
+            except tk.TclError:
+                pass
+        if reason:
+            log.info("auto-detect dismissed: %s", reason)
+            self.imu_status_lbl.configure(text=reason, fg=WARN)
+
+    def _cancel_auto_detect_poll(self) -> None:
+        ctx = self._auto_ctx
+        if not ctx:
+            return
+        after_id = ctx.get("poll_after")
+        if after_id is not None:
+            try:
+                self.root.after_cancel(after_id)
+            except (tk.TclError, ValueError):
+                pass
+            ctx["poll_after"] = None
+
+    def _schedule_auto_detect_poll(self) -> None:
+        ctx = self._auto_ctx
+        if not ctx:
+            return
+        self._cancel_auto_detect_poll()
+        ctx["poll_after"] = self.root.after(300, self._poll_auto_detect)
+
+    def _poll_auto_detect(self) -> None:
+        ctx = self._auto_ctx
+        if not ctx:
+            return
+        win = ctx.get("win")
+        try:
+            if win is None or not win.winfo_exists():
+                self._auto_ctx = None
+                return
+        except tk.TclError:
+            self._auto_ctx = None
+            return
+        self._refresh_auto_detect_sample(rebuild_radios=True)
+        self._refresh_auto_warnings()
+        self._refresh_auto_preview()
+        self._schedule_auto_detect_poll()
+
+    def _refresh_auto_detect_sample(self, *, rebuild_radios: bool) -> None:
+        """Pull a fresh accel mean into the open auto-detect dialog."""
+        ctx = self._auto_ctx
+        if not ctx:
+            return
+        accel = self._current_accel_means()
+        if accel is None:
+            return
+        gyro = self._current_gyro_means()
+        det = detect_mount_up(accel)
+        mag = math.sqrt(sum(c * c for c in accel))
+        prev = ctx["det"]
+        ctx["det"] = det
+        ctx["accel"] = accel
+        ctx["gyro"] = gyro
+        ctx["up_lbl"].configure(text=f"UP face:  {det.up_face}")
+        ctx["gravity_lbl"].configure(
+            text=(f"tilt {det.tilt_deg:.1f}° off vertical    "
+                  f"gravity {mag:.2f} g"))
+        if rebuild_radios and det.up_face != prev.up_face:
+            self._rebuild_auto_forward_radios(det)
+
+    def _rebuild_auto_forward_radios(self, det) -> None:
+        ctx = self._auto_ctx
+        if not ctx:
+            return
+        radios = ctx.get("radios")
+        if radios is None:
+            return
+        for child in radios.winfo_children():
+            child.destroy()
+        cur = ctx["fwd_var"].get()
+        if cur not in det.forward_candidates:
+            ctx["fwd_var"].set(det.forward_candidates[0])
+        for face in det.forward_candidates:
+            tk.Radiobutton(
+                radios, text=face, value=face, variable=ctx["fwd_var"],
+                command=lambda: self._refresh_auto_preview(),
+                bg=BG, fg=FG, selectcolor=PANEL, activebackground=BG,
+                activeforeground=FG, font=F_LABEL, anchor="w",
+                highlightthickness=0, bd=0).pack(side="left", padx=(0, 10))
+
+    def _sync_auto_flags_from_ui(self) -> None:
+        """Copy dialog checkboxes into `_auto_ctx` flags used by preview/Apply."""
+        ctx = self._auto_ctx
+        if not ctx:
+            return
+        offset_var = ctx.get("offset_var")
+        bias_var = ctx.get("bias_var")
+        if offset_var is not None:
+            ctx["use_offset"] = bool(offset_var.get())
+        if bias_var is not None:
+            ctx["use_bias"] = bool(bias_var.get())
+
+    def _on_auto_flag_toggle(self) -> None:
+        self._sync_auto_flags_from_ui()
+        self._refresh_auto_warnings()
+        self._refresh_auto_preview()
+
+    def _refresh_auto_warnings(self) -> None:
+        ctx = self._auto_ctx
+        if not ctx:
+            return
+        self._sync_auto_flags_from_ui()
+        frame = ctx.get("warn_frame")
+        if frame is None:
+            return
+        for child in frame.winfo_children():
+            child.destroy()
+        mag = math.sqrt(sum(c * c for c in ctx["accel"]))
+        for msg in self._auto_detect_warnings(
+                ctx["det"], mag, ctx["gyro"],
+                use_bias=bool(ctx.get("use_bias"))):
+            tk.Label(frame, text=f"⚠  {msg}", bg=BG, fg=WARN, font=F_TINY,
+                     wraplength=360, justify="left").pack(
+                         anchor="w", pady=(4, 0))
+        settled = not frame.winfo_children()
+        if settled:
+            tk.Label(frame, text="settled — ready to apply", bg=BG, fg=GOOD,
+                     font=F_TINY).pack(anchor="w", pady=(4, 0))
+
+    def _refresh_auto_preview(self) -> None:
+        ctx = self._auto_ctx
+        if not ctx:
+            return
+        self._sync_auto_flags_from_ui()
+        fwd = ctx["fwd_var"].get()
+        try:
+            mapping = build_auto_mapping(
+                ctx["uid"], fwd, ctx["det"].up_face, ctx["frame"],
+                accel_case=ctx["accel"],
+                use_manual_offset=ctx["use_offset"],
+                use_manual_gyro_bias=ctx["use_bias"],
+                gyro_bias=ctx["gyro"])
+        except ValueError as exc:
+            ctx["mapping"] = None
+            ctx["preview_lbl"].configure(text=str(exc), fg=BAD)
+            return
+        ctx["mapping"] = mapping
+        lines = [f"X+ = {mapping.x_plus_face}     Z+ = {mapping.z_plus_face}"
+                 f"     frame = {mapping.frame}"]
+        if ctx["use_offset"]:
+            lines.append(
+                f"manual offset (auto-level):  roll {mapping.roll_offset:+.2f}"
+                f"  pitch {mapping.pitch_offset:+.2f}  yaw "
+                f"{mapping.yaw_offset:+.2f}  deg")
+        else:
+            lines.append("manual offset:  off")
+        if ctx["use_bias"]:
+            if ctx["gyro"] is not None:
+                lines.append(
+                    f"gyro bias:  x {mapping.gyro_x_bias:+.3f}  "
+                    f"y {mapping.gyro_y_bias:+.3f}  "
+                    f"z {mapping.gyro_z_bias:+.3f}  deg/s")
+            else:
+                lines.append("gyro bias:  on, but no gyro channel in the "
+                             "stream - leaving 0")
+        else:
+            lines.append("gyro bias:  off")
+        ctx["preview_lbl"].configure(text="\n".join(lines), fg=FG)
+
+    def _apply_auto_mapping(self, mapping: ImuMapping) -> None:
+        """Load an auto-detected mapping into the panel and send it, reusing the
+        same patch/push/verify path as the manual Send."""
+        self._imu_mapping = mapping
+        self._apply_mapping_to_ui(mapping)
+        self._imu_dirty = True
+        self.imu_dirty_lbl.configure(text="unsaved (auto-detected)")
+        self._redraw_static()
+        log.info("auto-detected mapping queued for send: %s (offset=%s bias=%s)",
+                 mapping.summary(), mapping.use_manual_offset,
+                 mapping.use_manual_gyro_bias)
+        self._send_imu_mapping()
 
     # -------------------------------------------------------------- events
 
@@ -1621,6 +2180,8 @@ class ViewerApp:
                                  "Firmware attitude arcs")
         self.ublox_btn = add_icon(_icon_triad, self._toggle_ublox_axes,
                                   "Ublox triad (AIR)")
+        self.navcube_btn = add_icon(_icon_cube, self._toggle_nav_cube,
+                                    "Orientation cube")
         tk.Frame(left, bg=VHEAD, width=8).pack(side="left")
         self.renderer_btn = add_icon(_icon_gpu, self._toggle_renderer,
                                      "Renderer")
@@ -1642,6 +2203,7 @@ class ViewerApp:
         # Paint the initial ON/OFF state onto the fresh buttons.
         self.freeze_btn.set_active(self.frozen)
         self.grid_btn.set_active(self.show_grid)
+        self.navcube_btn.set_active(self.show_nav_cube)
         self._update_arcs_button()
         self._update_ublox_button()
         self._update_renderer_button()
@@ -1656,8 +2218,15 @@ class ViewerApp:
         """
         # Drop references BEFORE destroy so a concurrent tick/redraw cannot
         # call into a half-dead OpenGLFrame (that path hard-crashes on Windows).
+        # Free GPU resources first while the context is still alive.
+        old_gl = self.glview
         self.canvas = None
         self.glview = None
+        if old_gl is not None:
+            try:
+                old_gl.release_gl_resources()
+            except Exception:                         # noqa: BLE001
+                log.debug("GL resource release failed", exc_info=True)
         for child in list(self.view_host.winfo_children()):
             try:
                 child.destroy()
@@ -1704,6 +2273,7 @@ class ViewerApp:
                 self.glview.show_arcs = self.show_arcs
                 self.glview.show_ublox_axes = (
                     self.show_ublox_axes and self.ident.model.has_modem)
+                self.glview.show_nav_cube = self.show_nav_cube
                 self._bind_mouse(self.glview)
                 # The report is only populated once GL has initialised, so
                 # check again shortly after the first frame.
@@ -2206,6 +2776,7 @@ class ViewerApp:
 
     def _switch_device(self, ident: Identity) -> None:
         """Adopt a different attached unit: new model, clean channel state."""
+        self._dismiss_auto_detect("device changed — auto-detect cancelled")
         self.device_ready = True
         log.info("device attached: %s -> %s (%s)", self.ident.serial or "none",
                  ident.serial, ident.model.name)
@@ -2425,6 +2996,15 @@ class ViewerApp:
                                   else "Grid floor: OFF")
         if self.glview is not None:
             self.glview.show_grid = self.show_grid
+        self._redraw_static()
+
+    def _toggle_nav_cube(self) -> None:
+        self.show_nav_cube = not self.show_nav_cube
+        self.navcube_btn.set_active(self.show_nav_cube)
+        self.navcube_btn.set_tooltip("Orientation cube: ON" if self.show_nav_cube
+                                     else "Orientation cube: OFF")
+        if self.glview is not None:
+            self.glview.show_nav_cube = self.show_nav_cube
         self._redraw_static()
 
     def _apply_rxc_channels(self, channels: ImuChannels) -> None:
@@ -2733,7 +3313,7 @@ class ViewerApp:
         used for DEFAULT. Convert so a flat device looks flat in the viewport.
         """
         mapping = self._live_mapping_for_stream()
-        if mapping is None or mapping.x_plus_face == "DEFAULT":
+        if mapping is None:
             return accel
         case = remapped_accel_to_case(mapping, accel)
         rot = self._model_rotation_matrix()
@@ -2764,7 +3344,12 @@ class ViewerApp:
         """Body-frame basis for the XYZ triad from the edited IMU mapping."""
         if self._imu_mapping is None:
             return None
-        basis = mapping_preview_matrix(self._imu_mapping)
+        try:
+            basis = mapping_preview_matrix(self._imu_mapping)
+        except ValueError as exc:
+            # Never let a bad/odd mapping crash orbit/zoom redraws.
+            log.debug("axis preview skipped: %s", exc)
+            return None
         rot = self._model_rotation_matrix()
         if rot is None:
             return basis
@@ -2791,6 +3376,7 @@ class ViewerApp:
             self.glview.show_grid = self.show_grid
             self.glview.show_ublox_axes = (
                 self.show_ublox_axes and self.ident.model.has_modem)
+            self.glview.show_nav_cube = self.show_nav_cube
             try:
                 self.glview.tkExpose(None)
             except Exception as exc:                  # noqa: BLE001
@@ -2817,7 +3403,8 @@ class ViewerApp:
                                and self.ident.model.has_modem),
                            axis_basis=axis_basis,
                            show_arcs=self.show_arcs,
-                           attitude_angles=self._smoothed_angles())
+                           attitude_angles=self._smoothed_angles(),
+                           show_nav_cube=self.show_nav_cube)
 
         legend = "X red   Y green   Z blue   g dashed"
         if self.show_ublox_axes and self.ident.model.has_modem:

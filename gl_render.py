@@ -165,11 +165,55 @@ class GLView(OpenGLFrame):
         # AIR only: dotted NEO-M8U triad in the ICM Accel body frame
         # (same +X, flipped +Y/+Z). Off by default; viewer toggles it.
         self.show_ublox_axes = False
+        # Labelled orientation cube (FreeCAD-style), parked in a corner and
+        # tilting with the device so the named faces are always readable.
+        self.show_nav_cube = True
         self._ready = False
         self._fbo = None
         self._fbo_size = (0, 0)
         self._label_cache = collections.OrderedDict()
         self._prepare_geometry()
+
+    def release_gl_resources(self) -> None:
+        """Free FBO, mesh textures, and label-cache textures.
+
+        Call while the widget (and its GL context) is still alive — typically
+        just before destroying the view on a renderer / device swap. Skipping
+        this leaks GPU memory across repeated rebuilds.
+        """
+        if not self._ready:
+            return
+        try:
+            self.tkMakeCurrent()
+        except Exception:                             # noqa: BLE001
+            return
+        try:
+            if self._fbo is not None:
+                try:
+                    glDeleteFramebuffers(1, [self._fbo])
+                    glDeleteTextures([self._colour_tex])
+                    glDeleteRenderbuffers(1, [self._depth_rb])
+                except Exception:                     # noqa: BLE001
+                    pass
+                self._fbo = None
+            for entry in getattr(self, "_ranges", []):
+                tex = entry.get("texture")
+                if tex:
+                    try:
+                        glDeleteTextures([tex])
+                    except Exception:                 # noqa: BLE001
+                        pass
+                    entry["texture"] = None
+            while self._label_cache:
+                _key, old = self._label_cache.popitem(last=False)
+                if old:
+                    try:
+                        glDeleteTextures([old[0]])
+                    except Exception:                 # noqa: BLE001
+                        pass
+        except Exception:                             # noqa: BLE001
+            pass
+        self._ready = False
 
     # ------------------------------------------------------------- geometry
 
@@ -354,6 +398,110 @@ class GLView(OpenGLFrame):
             glViewport(0, 0, width, height)
             self._render_scene(width, height)
 
+        # Corner overlay, drawn straight to the default framebuffer (after the
+        # AA blit) so it stays crisp and never fights the model for depth.
+        if self.show_nav_cube:
+            self._draw_nav_cube(width, height)
+
+    # Enclosure faces in the sensor/body frame, matching imu_rxc.FACE_VECTORS
+    # (FRONT=+X, BACK=-X, LEFT=+Y, RIGHT=-Y, TOP=+Z, BOTTOM=-Z). The label
+    # colour matches the axis that face sits on, tying the cube to the triad.
+    _NAV_H = 1.0
+    NAV_FACES = (
+        ("FRONT",  (1.0, 0.0, 0.0),
+         [(1, -1, -1), (1, 1, -1), (1, 1, 1), (1, -1, 1)]),
+        ("BACK",   (-1.0, 0.0, 0.0),
+         [(-1, 1, -1), (-1, -1, -1), (-1, -1, 1), (-1, 1, 1)]),
+        ("LEFT",   (0.0, 1.0, 0.0),
+         [(1, 1, -1), (-1, 1, -1), (-1, 1, 1), (1, 1, 1)]),
+        ("RIGHT",  (0.0, -1.0, 0.0),
+         [(-1, -1, -1), (1, -1, -1), (1, -1, 1), (-1, -1, 1)]),
+        ("TOP",    (0.0, 0.0, 1.0),
+         [(-1, -1, 1), (1, -1, 1), (1, 1, 1), (-1, 1, 1)]),
+        ("BOTTOM", (0.0, 0.0, -1.0),
+         [(1, -1, -1), (-1, -1, -1), (-1, 1, -1), (1, 1, -1)]),
+    )
+
+    def _draw_nav_cube(self, width: int, height: int) -> None:
+        """A small labelled cube that mirrors the model's orientation so the
+        six named enclosure faces stay glued to the same sides as the mesh."""
+        size = max(78, min(120, int(min(width, height) * 0.17)))
+        margin = 10
+        glViewport(width - size - margin, height - size - margin, size, size)
+
+        glMatrixMode(GL_PROJECTION)
+        glPushMatrix()
+        glLoadIdentity()
+        r = 2.25
+        glOrtho(-r, r, -r, r, -10.0, 10.0)
+        glMatrixMode(GL_MODELVIEW)
+        glPushMatrix()
+        glLoadIdentity()
+        # Same camera orbit, then the device attitude -- a labelled twin of the
+        # model's pose. Mirrors _render_scene's transform order exactly.
+        glRotatef(self.elevation + 90.0, 1.0, 0.0, 0.0)
+        glRotatef(self.azimuth, 0.0, 0.0, 1.0)
+        if self.attitude_matrix is not None:
+            self._mult_matrix(self.attitude_matrix)
+        else:
+            pitch, roll = self.attitude
+            yaw = 0.0
+            if self.attitude_angles and self.attitude_angles[2] is not None:
+                yaw = self.attitude_angles[2]
+            glRotatef(yaw, 0.0, 0.0, 1.0)
+            glRotatef(-pitch, 0.0, 1.0, 0.0)
+            glRotatef(roll, 1.0, 0.0, 0.0)
+
+        glClear(GL_DEPTH_BUFFER_BIT)
+        glEnable(GL_DEPTH_TEST)
+        glDisable(GL_LIGHTING)
+
+        modelview = glGetFloatv(GL_MODELVIEW_MATRIX)
+
+        def eye_z(n):
+            # Normal's eye-space Z; > 0 means the face points at the camera.
+            return (modelview[0][2] * n[0] + modelview[1][2] * n[1]
+                    + modelview[2][2] * n[2])
+
+        h = self._NAV_H
+        axis_colour = {"FRONT": self.AXIS_X, "BACK": self.AXIS_X,
+                       "LEFT": self.AXIS_Y, "RIGHT": self.AXIS_Y,
+                       "TOP": self.AXIS_Z, "BOTTOM": self.AXIS_Z}
+
+        # Filled faces, brighter when they face the camera.
+        for _name, n, quad in self.NAV_FACES:
+            v = 0.15 + 0.12 * max(0.0, eye_z(n))
+            glColor3f(v, v, v * 1.06)
+            glBegin(GL_QUADS)
+            for cx, cy, cz in quad:
+                glVertex3f(cx * h, cy * h, cz * h)
+            glEnd()
+
+        # Edges.
+        glColor3f(0.44, 0.47, 0.52)
+        glLineWidth(1.5)
+        for _name, _n, quad in self.NAV_FACES:
+            glBegin(GL_LINE_LOOP)
+            for cx, cy, cz in quad:
+                glVertex3f(cx * h, cy * h, cz * h)
+            glEnd()
+        glLineWidth(1.0)
+
+        # Labels only on the camera-facing faces, so back labels never bleed
+        # through. _draw_label billboards using this same modelview.
+        for name, n, _quad in self.NAV_FACES:
+            if eye_z(n) <= 0.10:
+                continue
+            centre = (n[0] * 1.04 * h, n[1] * 1.04 * h, n[2] * 1.04 * h)
+            self._draw_label(name, centre, axis_colour[name], scale=0.5)
+
+        glMatrixMode(GL_PROJECTION)
+        glPopMatrix()
+        glMatrixMode(GL_MODELVIEW)
+        glPopMatrix()
+        glViewport(0, 0, width, height)
+        glEnable(GL_DEPTH_TEST)
+
     def _render_scene(self, width: int, height: int) -> None:
         glClearColor(*BG)
         glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT)
@@ -490,7 +638,9 @@ class GLView(OpenGLFrame):
 
     def _draw_grid(self) -> None:
         glDisable(GL_LIGHTING)
-        z = -self.model_size[2] / 2.0        # flush with the model underside
+        # Through the model origin so the gimbal and mesh sit on the plane
+        # instead of hovering above a "table" under the enclosure.
+        z = 0.0
         extent = self.GRID_HALF * self.GRID_STEP
         glBegin(GL_LINES)
         for i in range(-self.GRID_HALF, self.GRID_HALF + 1):
@@ -585,7 +735,7 @@ class GLView(OpenGLFrame):
         origin the triad never appears to drift.
         """
         extent = self.GRID_HALF * self.GRID_STEP
-        z = -self.model_size[2] / 2.0
+        z = 0.0
         # Same rotations _render_scene applies, in the same order.
         elevation = math.radians(self.elevation + 90.0)
         azimuth = math.radians(self.azimuth)
