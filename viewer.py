@@ -44,7 +44,7 @@ from imu_rxc import (DEFAULT_X_FACE, DEFAULT_Y_FACE, DEFAULT_Z_FACE,
                      build_auto_mapping, decode_imu_channels,
                      decode_imu_mapping, detect_mount_up,
                      mapping_preview_matrix, mappings_match, patch_imu_mapping,
-                     remapped_accel_to_case, resolved_faces, transform_vec,
+                     resolved_faces, transform_vec,
                      validate_mapping)
 from live_imu import (ChannelStats, LiveSession, name_channels,
                       resolve_attitude, resolve_axes, yaw_uid_from_names)
@@ -1020,7 +1020,7 @@ class ViewerApp:
         # still have something to update if needed.
         self.attitude_lbl = self.fw_p_lbl
         tk.Label(right,
-                 text="FW = firmware (arcs)    calc = from accelerometer",
+                 text="FW = firmware (arcs)    calc = accel in mapped frame",
                  bg=BG, fg=MUTED, font=F_TINY).pack(anchor="w", padx=14)
 
         # Accelerometer readout as a Blender-style value table: one segmented
@@ -1122,6 +1122,15 @@ class ViewerApp:
 
     def _build_imu_remap_panel(self, parent: tk.Frame) -> None:
         """Right-panel controls matching the ReXdesk IMU remapping UI."""
+        # Everything nests in a highlightable box so unsent edits can be framed
+        # in the product colour (blue for AIR, yellow for ReXgen 2). The border
+        # is 2px always -- painted BG (invisible) when clean, accent when dirty
+        # -- so toggling it never shifts the layout.
+        box = tk.Frame(parent, bg=BG, highlightthickness=2,
+                       highlightbackground=BG, highlightcolor=BG, bd=0)
+        box.pack(fill="x", pady=(0, 2))
+        self.imu_remap_box = box
+        parent = box
         tk.Label(parent, text="IMU REMAPPING", bg=BG, fg=MUTED,
                  font=F_TINY_B).pack(anchor="w", padx=14,
                                                     pady=(16, 2))
@@ -1164,13 +1173,6 @@ class ViewerApp:
                                   font=M_TINY, width=10, anchor="w",
                                   padx=4, pady=2)
         self.imu_y_lbl.pack(anchor="w", pady=(2, 0))
-
-        tk.Label(
-            parent,
-            text=(f"DEFAULT = chip axes (mapping not applied): "
-                  f"X {DEFAULT_X_FACE} · Y {DEFAULT_Y_FACE} · Z {DEFAULT_Z_FACE}"),
-            bg=BG, fg=MUTED, font=F_TINY, justify="left",
-        ).pack(anchor="w", padx=14, pady=(0, 4))
 
         # Manual offsets
         self.imu_use_offset = tk.BooleanVar(value=False)
@@ -1286,6 +1288,30 @@ class ViewerApp:
         self._on_imu_offset_toggle()
         self._on_imu_bias_toggle()
 
+    def _set_imu_dirty_style(self, dirty: bool) -> None:
+        """Frame the remap box and fill the Send button in the product colour
+        while there are unsent edits, so it is obvious nothing is on the device
+        yet. Colour is per-device (self.accent): blue AIR, yellow ReXgen 2."""
+        box = getattr(self, "imu_remap_box", None)
+        if box is not None:
+            edge = self.accent if dirty else BG
+            box.configure(highlightbackground=edge, highlightcolor=edge)
+        btn = getattr(self, "imu_send_btn", None)
+        if btn is not None:
+            if dirty:
+                style = ttk.Style()
+                style.configure("Dirty.TButton", background=self.accent,
+                                foreground=on_accent(self.accent),
+                                font=F_LABEL, padding=(8, 3), relief="flat",
+                                borderwidth=0, focuscolor=self.accent)
+                style.map("Dirty.TButton",
+                          background=[("active", self.accent),
+                                      ("disabled", BG)],
+                          foreground=[("disabled", "#555555")])
+                btn.configure(style="Dirty.TButton")
+            else:
+                btn.configure(style="TButton")
+
     def _on_imu_offset_toggle(self, *_args) -> None:
         use = bool(self.imu_use_offset.get()) and self._imu_mapping is not None
         state = "normal" if use else "disabled"
@@ -1349,8 +1375,7 @@ class ViewerApp:
         """Status note when DEFAULT means remapping is not applied."""
         if (mapping.x_plus_face == "DEFAULT"
                 or mapping.z_plus_face == "DEFAULT"):
-            return ("DEFAULT present — mapping not applied "
-                    f"(chip {DEFAULT_X_FACE}/{DEFAULT_Y_FACE}/{DEFAULT_Z_FACE})")
+            return "DEFAULT present — mapping not applied"
         return None
 
     def _apply_mapping_to_ui(self, mapping: ImuMapping | None) -> None:
@@ -1359,6 +1384,7 @@ class ViewerApp:
                 text="no IMU_CONFIGURATION on device", fg=WARN)
             self.imu_send_btn.configure(state="disabled")
             self.imu_dirty_lbl.configure(text="")
+            self._set_imu_dirty_style(False)
             if getattr(self, "imu_y_lbl", None) is not None:
                 self.imu_y_lbl.configure(text="—")
             return
@@ -1377,6 +1403,7 @@ class ViewerApp:
             self.imu_gz_var.set(f"{mapping.gyro_z_bias:.3f}")
             self._imu_dirty = False
             self.imu_dirty_lbl.configure(text="")
+            self._set_imu_dirty_style(False)
             self._update_y_face_label(mapping)
             note = self._default_mapping_note(mapping)
             self.imu_status_lbl.configure(
@@ -1384,6 +1411,66 @@ class ViewerApp:
             self._set_imu_controls_enabled(True)
         finally:
             self._imu_suppress = False
+
+    def _draw_frame_triad(self, c: tk.Canvas, frd: bool) -> None:
+        """Little F/L/U (FLU) or F/R/D (FRD) triad, in the axis colours.
+
+        Classic isometric layout (120° in screen space): one axis vertical,
+        the other two ~30° below/above the horizontal — matching textbook
+        XYZ triad diagrams, not a perspective camera view.
+        """
+        c.delete("all")
+        w, h = int(c["width"]), int(c["height"])
+        ox, oy = w // 2, h // 2
+        # Equal length; cos/sin 30° for the slanted pair.
+        length = 24
+        hx = int(round(length * 0.866))   # cos 30°
+        hy = int(round(length * 0.5))     # sin 30°
+        # Keep letters clear of the arrowheads and the canvas edge.
+        gap = 14
+
+        def arrow(dx, dy, colour, letter):
+            c.create_line(ox, oy, ox + dx, oy + dy, fill=colour, width=2,
+                          arrow="last", arrowshape=(8, 10, 4))
+            if dx == 0:
+                lx, ly = ox, oy + dy + (-gap if dy < 0 else gap)
+            else:
+                # Push the label further along the same ray as the axis.
+                scale = (length + gap) / length
+                lx = ox + int(round(dx * scale))
+                ly = oy + int(round(dy * scale))
+            c.create_text(lx, ly, text=letter, fill=colour, font=F_TINY_B)
+
+        if frd:
+            # D vertical down; F / R mirrored above the horizontal.
+            arrow(hx, -hy, "#ff5d5d", "F")                   # forward (X)
+            arrow(-hx, -hy, "#5dff8f", "R")                  # right (Y)
+            arrow(0, length, "#6db4ff", "D")                 # down (Z)
+        else:
+            # U vertical up; F / L ~30° below horizontal (textbook XYZ).
+            arrow(hx, hy, "#ff5d5d", "F")                    # forward (X)
+            arrow(-hx, hy, "#5dff8f", "L")                   # left (Y)
+            arrow(0, -length, "#6db4ff", "U")                # up (Z)
+
+    def _draw_frame_switch(self, c: tk.Canvas, frd: bool) -> None:
+        """Grey sliding toggle: FLU (left) <-> FRD (right)."""
+        c.delete("all")
+        cy = int(c["height"]) // 2
+        track_l, track_r, r = 40, 78, 9
+        track = "#555555"
+        c.create_oval(track_l - r, cy - r, track_l + r, cy + r,
+                      fill=track, outline="")
+        c.create_oval(track_r - r, cy - r, track_r + r, cy + r,
+                      fill=track, outline="")
+        c.create_rectangle(track_l, cy - r, track_r, cy + r,
+                           fill=track, outline="")
+        kx, kr = (track_r if frd else track_l), 7
+        c.create_oval(kx - kr, cy - kr, kx + kr, cy + kr,
+                      fill="#d0d0d0", outline="")
+        c.create_text(24, cy, text="FLU", anchor="e",
+                      fill=(MUTED if frd else FG), font=F_TINY_B)
+        c.create_text(94, cy, text="FRD", anchor="w",
+                      fill=(FG if frd else MUTED), font=F_TINY_B)
 
     def _on_imu_ui_changed(self, *_args) -> None:
         if getattr(self, "_imu_suppress", False):
@@ -1393,6 +1480,13 @@ class ViewerApp:
         edited = self._mapping_from_ui()
         if edited is None:
             return
+        # Dirty means "differs from what is actually on the logger", compared
+        # field-by-field -- NOT "this handler fired". It runs on every combobox
+        # select, spinbox edit, and (crucially) whenever controls are re-enabled
+        # after a pull, which re-fires the offset/bias toggles. Blindly setting
+        # dirty here flagged a freshly-pulled, unchanged mapping as "unsaved".
+        device = self._device_imu_mapping
+        dirty = device is None or bool(mappings_match(device, edited))
         try:
             validate_mapping(edited)
             note = self._default_mapping_note(edited)
@@ -1401,11 +1495,12 @@ class ViewerApp:
                 self._update_y_face_label(edited)
             else:
                 _rx, ry, _rz = resolved_faces(edited)
+                verb = "preview" if dirty else "on device"
                 self.imu_status_lbl.configure(
-                    text=(f"preview  {edited.x_plus_face}/"
+                    text=(f"{verb}  {edited.x_plus_face}/"
                           f"{edited.z_plus_face}/{edited.frame}  "
                           f"(Y={ry})"),
-                    fg=FG)
+                    fg=FG if dirty else GOOD)
                 self.imu_y_lbl.configure(text=ry)
         except ValueError as exc:
             self.imu_status_lbl.configure(text=str(exc), fg=BAD)
@@ -1413,10 +1508,11 @@ class ViewerApp:
             self._update_y_face_label(edited)
             return
         self._imu_mapping = edited
-        self._imu_dirty = True
-        self.imu_dirty_lbl.configure(text="unsaved")
+        self._imu_dirty = dirty
+        self.imu_dirty_lbl.configure(text="unsaved" if dirty else "")
         if not self._imu_busy:
             self.imu_send_btn.configure(state="normal")
+        self._set_imu_dirty_style(dirty)
         self._redraw_static()
 
     def _pull_imu_mapping(self) -> None:
@@ -1663,8 +1759,13 @@ class ViewerApp:
                 self._prev_mesh_attitude = None
                 decoded = result["decoded"]
                 self._apply_mapping_to_ui(decoded)
+                try:
+                    fwd_face = resolved_faces(decoded)[0]
+                except ValueError:
+                    fwd_face = decoded.x_plus_face
                 self.imu_status_lbl.configure(
-                    text=(f"verified on device  {decoded.summary()}"),
+                    text=(f"✓ Forward = {fwd_face}  ·  set on device "
+                          f"({decoded.summary()})"),
                     fg=GOOD)
                 self.imu_dirty_lbl.configure(text="")
             elif result.get("pushed") and result.get("verify"):
@@ -1701,19 +1802,29 @@ class ViewerApp:
 
     # --------------------------------------------------- auto-detect mounting
 
-    def _current_accel_means(self) -> tuple[float, float, float] | None:
-        """Mean accel per axis (g) in the enclosure/case frame.
+    def _current_raw_accel_means(self) -> tuple[float, float, float] | None:
+        """Mean accel per axis (g) in the RAW sensor/body frame (USB stream).
 
-        Live USB samples are in the logger's remapped frame once a face map is
-        on the device. Convert back to case so detect_mount_up / face names
-        match the mesh and nav cube (which also pose in case frame).
+        Face remap does not alter this stream (bench-verified). Firmware Manual
+        Offset / Orient math use this frame -- not the host mesh/case frame.
         """
         if not self.axes:
             return None
         if not all(u in self.stats and self.stats[u].count >= 10
                    for u in self.axes):
             return None
-        stream = tuple(self.stats[u].mean for u in self.axes)
+        return tuple(self.stats[u].mean for u in self.axes)
+
+    def _current_accel_means(self) -> tuple[float, float, float] | None:
+        """Mean accel per axis (g) in the enclosure/case (mesh) frame.
+
+        Raw USB samples plus the per-model chip-mounting rotation
+        (_accel_for_mesh: identity on ReXgen 2, Rz(-90°) on AIR). Used for
+        detect_mount_up / face names / the nav cube -- NOT for level_offset.
+        """
+        stream = self._current_raw_accel_means()
+        if stream is None:
+            return None
         return self._accel_for_mesh(stream)
 
     def _current_gyro_means(self) -> tuple[float, float, float] | None:
@@ -1744,12 +1855,13 @@ class ViewerApp:
             self.imu_status_lbl.configure(
                 text="no live accelerometer yet - wait for the stream", fg=WARN)
             return
+        accel_raw = self._current_raw_accel_means()
         gyro = self._current_gyro_means()
         mag = math.sqrt(sum(c * c for c in accel))
         det = detect_mount_up(accel)
         log.info("auto-detect: up=%s tilt=%.1f mag=%.3f gyro=%s",
                  det.up_face, det.tilt_deg, mag, gyro)
-        self._open_auto_detect_dialog(det, accel, mag, gyro)
+        self._open_auto_detect_dialog(det, accel, accel_raw, mag, gyro)
 
     def _recent_spread(self, uids, *, last_n: int | None = 50) -> float | None:
         """Largest peak-to-peak swing across `uids` over the recent window.
@@ -1811,7 +1923,7 @@ class ViewerApp:
                         "it is spinning; untick gyro bias or hold still.")
         return msgs
 
-    def _open_auto_detect_dialog(self, det, accel, mag, gyro) -> None:
+    def _open_auto_detect_dialog(self, det, accel, accel_raw, mag, gyro) -> None:
         frame = self.imu_frame_var.get()
         use_offset = bool(self.imu_use_offset.get())
         use_bias = bool(self.imu_use_bias.get())
@@ -1858,6 +1970,41 @@ class ViewerApp:
                 activeforeground=FG, font=F_LABEL, anchor="w",
                 highlightthickness=0, bd=0).pack(side="left", padx=(0, 10))
 
+        # Coordinate frame: FLU vs FRD, as a grey switch with a live triad so
+        # the acronyms are self-explanatory. Feeds ctx["frame"] -> preview/Apply.
+        tk.Label(win, text="COORDINATE FRAME", bg=BG, fg=MUTED,
+                 font=F_TINY_B).pack(anchor="w", padx=pad, pady=(14, 2))
+        frame_var = tk.StringVar(value=frame)
+        frame_row = tk.Frame(win, bg=BG)
+        frame_row.pack(anchor="w", padx=pad, fill="x")
+        frame_switch = tk.Canvas(frame_row, width=118, height=26, bg=BG,
+                                 highlightthickness=0, cursor="hand2")
+        frame_switch.pack(side="left", pady=(2, 0))
+        frame_triad = tk.Canvas(frame_row, width=120, height=100, bg=PANEL,
+                                highlightthickness=0)
+        frame_triad.pack(side="left", padx=(16, 0))
+        frame_legend = tk.Label(frame_row, text="", bg=BG, fg=FG,
+                                font=F_TINY, justify="left")
+        frame_legend.pack(side="left", anchor="n", padx=(10, 0))
+
+        def render_frame_ui():
+            frd = frame_var.get() == "FRD"
+            self._draw_frame_switch(frame_switch, frd)
+            self._draw_frame_triad(frame_triad, frd)
+            frame_legend.configure(
+                text=("FRD\nForward\nRight\nDown" if frd
+                      else "FLU\nForward\nLeft\nUp"))
+
+        def toggle_frame(_event=None):
+            frame_var.set("FLU" if frame_var.get() == "FRD" else "FRD")
+            if self._auto_ctx is not None:
+                self._auto_ctx["frame"] = frame_var.get()
+            render_frame_ui()
+            self._refresh_auto_preview()
+
+        frame_switch.bind("<Button-1>", toggle_frame)
+        render_frame_ui()
+
         # Same flags as ReXdesk / the side panel — toggled here so Apply does
         # not depend on remembering to tick them on the main form first.
         tk.Label(win, text="OPTIONAL COMPENSATION", bg=BG, fg=MUTED,
@@ -1887,8 +2034,10 @@ class ViewerApp:
 
         # Closure state the preview and Apply share. Live poll refreshes
         # accel/gyro/up so waiting with the dialog open clears settle warnings.
+        # accel = mesh/case (face detect); accel_raw = sensor frame (offsets).
         self._auto_ctx = {
-            "det": det, "accel": accel, "gyro": gyro, "frame": frame,
+            "det": det, "accel": accel, "accel_raw": accel_raw, "gyro": gyro,
+            "frame": frame,
             "uid": uid, "use_offset": use_offset, "use_bias": use_bias,
             "offset_var": offset_var, "bias_var": bias_var,
             "fwd_var": fwd_var, "preview_lbl": preview_lbl, "mapping": None,
@@ -2019,12 +2168,14 @@ class ViewerApp:
         accel = self._current_accel_means()
         if accel is None:
             return
+        accel_raw = self._current_raw_accel_means()
         gyro = self._current_gyro_means()
         det = detect_mount_up(accel)
         mag = math.sqrt(sum(c * c for c in accel))
         prev = ctx["det"]
         ctx["det"] = det
         ctx["accel"] = accel
+        ctx["accel_raw"] = accel_raw
         ctx["gyro"] = gyro
         ctx["up_lbl"].configure(text=f"UP face:  {det.up_face}")
         ctx["gravity_lbl"].configure(
@@ -2101,7 +2252,7 @@ class ViewerApp:
         try:
             mapping = build_auto_mapping(
                 ctx["uid"], fwd, ctx["det"].up_face, ctx["frame"],
-                accel_case=ctx["accel"],
+                accel_sensor=ctx.get("accel_raw") or ctx["accel"],
                 use_manual_offset=ctx["use_offset"],
                 use_manual_gyro_bias=ctx["use_bias"],
                 gyro_bias=ctx["gyro"])
@@ -2139,6 +2290,7 @@ class ViewerApp:
         self._apply_mapping_to_ui(mapping)
         self._imu_dirty = True
         self.imu_dirty_lbl.configure(text="unsaved (auto-detected)")
+        self._set_imu_dirty_style(True)
         self._redraw_static()
         log.info("auto-detected mapping queued for send: %s (offset=%s bias=%s)",
                  mapping.summary(), mapping.use_manual_offset,
@@ -2491,9 +2643,37 @@ class ViewerApp:
         fr, fp, fy = self._filt_angles
         return (fr, fp, None if yaw is None else fy)
 
+    def _accel_output_frame(self, accel: tuple) -> tuple:
+        """Live accel projected into the edited mapping's OUTPUT frame.
+
+        The logger computes Orient in the remapped output frame from the RAW
+        sensor stream (Manual Offset is applied there). Project with the same
+        preview matrix the XYZ arrows use so the "calc" readout tracks what
+        the device will report after Send -- including the AIR, whose host
+        mesh/case frame is Rz(-90°) from the chip and must NOT be used here.
+        DEFAULT/identity mappings pass the sample through unchanged.
+        """
+        mapping = self._imu_mapping
+        if mapping is None:
+            return accel
+        try:
+            m = mapping_preview_matrix(mapping)   # cols = output axes
+        except ValueError:
+            return accel
+        # Output components: M^T @ raw (firmware sensor frame, not mesh/case).
+        return (
+            m[0][0] * accel[0] + m[1][0] * accel[1] + m[2][0] * accel[2],
+            m[0][1] * accel[0] + m[1][1] * accel[1] + m[2][1] * accel[2],
+            m[0][2] * accel[0] + m[1][2] * accel[1] + m[2][2] * accel[2],
+        )
+
     def _host_display_angles(self, accel: tuple) -> tuple[float, float]:
-        """Our continuous pitch/roll from accel (what the mesh is based on)."""
-        ax, ay, az = accel
+        """Continuous pitch/roll in the edited mapping's OUTPUT frame.
+
+        Projected into the remapped frame first (see _accel_output_frame) so
+        the readout matches what the logger will report, not the raw chip axes.
+        """
+        ax, ay, az = self._accel_output_frame(accel)
         prev = getattr(self, "_host_filt_pr", None)
         if prev is None:
             pitch, roll = continuous_gravity_angles(ax, ay, az)
@@ -2689,9 +2869,18 @@ class ViewerApp:
     def _restart_stream(self, reason: str) -> None:
         """Stop/start the live session without re-reading identity."""
         if self._stream_restarts >= 3:
+            # Bouncing the USB session 3x did not help, so the fault is more
+            # likely the device than the handle: unplugged, hot-swapped, or
+            # wedged firmware. Escalate to a full re-identify -- that adopts a
+            # swapped-in unit (or drops to the waiting screen if it is gone)
+            # instead of freezing on the old model and logging "gave up"
+            # forever, which is exactly what stranded a hot-swap before.
+            log.warning("stream restarts exhausted (%s) - re-identifying",
+                        reason)
             self.status.configure(
-                text="no data - check IMU USB config / unplug+replug", fg=BAD)
-            log.error("gave up restarting stream (%s)", reason)
+                text="no data - re-identifying device...", fg=WARN)
+            self._stream_restarts = 0
+            self._reidentify()
             return
         self._stream_restarts += 1
         self._reidentifying = True
@@ -2749,8 +2938,13 @@ class ViewerApp:
 
         if ident is not None and ident.ready:
             if ident.serial and ident.serial != self.ident.serial:
-                self._switch_device(ident)
-                self._reidentifying = False
+                # Never let a switch failure leave _reidentifying stuck True --
+                # that would silently disable the watchdog for the rest of the
+                # run and strand the next hot-swap.
+                try:
+                    self._switch_device(ident)
+                finally:
+                    self._reidentifying = False
                 return
         if ident is None or not ident.ready:
             # Device has gone. Drop back to the waiting screen rather than
@@ -3297,29 +3491,22 @@ class ViewerApp:
             mesh3d.rot_z(rz),
             mesh3d.mat_mul(mesh3d.rot_y(ry), mesh3d.rot_x(rx)))
 
-    def _live_mapping_for_stream(self) -> ImuMapping | None:
-        """Mapping that describes the live USB accel (what's on the device)."""
-        if self._device_imu_mapping is not None:
-            return self._device_imu_mapping
-        if self._imu_mapping is not None and not self._imu_dirty:
-            return self._imu_mapping
-        return None
-
     def _accel_for_mesh(self, accel: tuple) -> tuple:
-        """Remapped live accel → mesh body frame (enclosure / chip-aligned).
+        """Live accel to the mesh body frame (enclosure / chip-aligned).
 
-        After a non-DEFAULT face remap the logger streams FLU (etc.) relative to
-        enclosure faces, but the mesh body frame is still the case/chip frame
-        used for DEFAULT. Convert so a flat device looks flat in the viewport.
+        The live USB accel stream is the RAW sensor/body frame; the IMU face
+        remap (X/Z Plus Face) does NOT alter it -- verified on-bench (changing
+        Z Plus Face with the unit held still left Accel Z at +1 g). The remap
+        only changes the firmware Orientation channels, not this stream, so it
+        must NOT be un-remapped here. The only correction is the per-model
+        chip-mounting rotation (identity for the ReXgen 2; -90 deg about Z for
+        the AIR, whose ICM sits rotated on the PCB) so the raw gravity vector
+        and the enclosure mesh share one chip-aligned frame.
         """
-        mapping = self._live_mapping_for_stream()
-        if mapping is None:
-            return accel
-        case = remapped_accel_to_case(mapping, accel)
         rot = self._model_rotation_matrix()
         if rot is None:
-            return case
-        return transform_vec(rot, case)
+            return accel
+        return transform_vec(rot, accel)
 
     def _mesh_attitude(self, accel: tuple | None):
         """Body->world matrix for posing the mesh.
@@ -3341,7 +3528,12 @@ class ViewerApp:
         return matrix
 
     def _axis_basis(self):
-        """Body-frame basis for the XYZ triad from the edited IMU mapping."""
+        """Body-frame basis for the XYZ triad from the edited IMU mapping.
+
+        Face remap plus manual level offset (when enabled), expressed in the
+        mesh/chip-aligned frame. Shared by the body arrows and the corner
+        FWD/LEFT/UP triad so both show the same leveled output axes.
+        """
         if self._imu_mapping is None:
             return None
         try:
@@ -3353,12 +3545,22 @@ class ViewerApp:
         rot = self._model_rotation_matrix()
         if rot is None:
             return basis
-        # Express remapped axes (case) in the chip-aligned mesh body frame.
+        # Express remapped axes (sensor frame) in the chip-aligned mesh frame.
         return mesh3d.mat_mul(rot, basis)
+
+    def _axis_forward_face(self) -> str | None:
+        """Enclosure face the current mapping calls forward (+X), for the tag."""
+        if self._imu_mapping is None:
+            return None
+        try:
+            return resolved_faces(self._imu_mapping)[0]
+        except ValueError:
+            return None
 
     def _draw(self, pitch: float, roll: float, accel: tuple) -> None:
         attitude = self._mesh_attitude(accel)
         axis_basis = self._axis_basis()
+        axis_forward_face = self._axis_forward_face()
         # Gravity arrow must use the same body frame as the attitude matrix.
         body_accel = self._accel_for_mesh(accel) if accel is not None else None
 
@@ -3371,6 +3573,9 @@ class ViewerApp:
             self.glview.set_attitude(pitch, roll)
             self.glview.set_attitude_matrix(attitude)
             self.glview.set_axis_basis(axis_basis)
+            # Same leveled basis as the body arrows (face remap + offset).
+            self.glview.set_world_triad_basis(axis_basis)
+            self.glview.set_axis_forward_face(axis_forward_face)
             self.glview.set_gravity(body_accel)
             self.glview.set_attitude_angles(*self._smoothed_angles())
             self.glview.show_grid = self.show_grid
@@ -3402,6 +3607,8 @@ class ViewerApp:
                                self.show_ublox_axes
                                and self.ident.model.has_modem),
                            axis_basis=axis_basis,
+                           world_triad_basis=axis_basis,
+                           axis_forward_face=axis_forward_face,
                            show_arcs=self.show_arcs,
                            attitude_angles=self._smoothed_angles(),
                            show_nav_cube=self.show_nav_cube)

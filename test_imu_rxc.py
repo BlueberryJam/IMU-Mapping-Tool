@@ -290,6 +290,45 @@ class AutoMountTests(unittest.TestCase):
         self.assertAlmostEqual(gy, 0.0, places=4)
         self.assertAlmostEqual(gz, 1.0, places=4)     # +Z up for FLU
 
+    def test_level_offset_from_mesh_frame_swaps_roll_pitch_on_air(self):
+        """AIR: host mesh uses Rz(-90°); firmware offsets use raw chip accel.
+
+        Computing the offset from the mesh/case vector puts the correction in
+        roll; the logger needs it in pitch. Live symptom: Orient ROLL/PITCH
+        both stay ~±tilt after Apply. Offset from raw flattens Orient.
+        """
+        tilt = math.radians(6.5)
+        raw = (-math.sin(tilt), 0.0, math.cos(tilt))   # Accel X ≈ -0.11
+        # MODEL_ROTATION["air"] = (0, 0, -90)
+        rz = math.radians(-90.0)
+        c, s = math.cos(rz), math.sin(rz)
+        case = (c * raw[0] - s * raw[1], s * raw[0] + c * raw[1], raw[2])
+
+        roll_case, pitch_case, _ = level_offset("FRONT", "TOP", "FLU", case)
+        roll_raw, pitch_raw, _ = level_offset("FRONT", "TOP", "FLU", raw)
+        # Case-frame math parks the correction in roll; sensor-frame in pitch.
+        self.assertAlmostEqual(abs(roll_case), 6.5, places=1)
+        self.assertAlmostEqual(pitch_case, 0.0, places=4)
+        self.assertAlmostEqual(roll_raw, 0.0, places=4)
+        self.assertAlmostEqual(abs(pitch_raw), 6.5, places=1)
+
+        # Wrong (old) offsets applied in the sensor frame leave ~±tilt on both.
+        wrong = ImuMapping(uid=1, x_plus_face="FRONT", z_plus_face="TOP",
+                           frame="FLU", use_manual_offset=True,
+                           roll_offset=roll_case, pitch_offset=pitch_case)
+        wx, wy, wz = self._corrected_gravity(wrong, raw)
+        self.assertGreater(abs(wx), 0.05)
+        self.assertGreater(abs(wy), 0.05)
+
+        # Correct: build_auto_mapping fed the raw stream flattens Orient.
+        right = build_auto_mapping(
+            1, "FRONT", "TOP", "FLU",
+            accel_sensor=raw, use_manual_offset=True)
+        gx, gy, gz = self._corrected_gravity(right, raw)
+        self.assertAlmostEqual(gx, 0.0, places=4)
+        self.assertAlmostEqual(gy, 0.0, places=4)
+        self.assertAlmostEqual(gz, 1.0, places=4)
+
     def test_remapped_accel_to_case_undoes_manual_offsets(self):
         """Live stream is offset-corrected; undo must recover case gravity.
 
@@ -300,7 +339,7 @@ class AutoMountTests(unittest.TestCase):
                       math.cos(math.radians(5.0)))
         mapping = build_auto_mapping(
             18, "FRONT", "TOP", "FLU",
-            accel_case=accel_case, use_manual_offset=True)
+            accel_sensor=accel_case, use_manual_offset=True)
         # Device output ≈ level after offsets: invert preview to get stream.
         preview = mapping_preview_matrix(mapping)
         inv = tuple(tuple(preview[j][i] for j in range(3)) for i in range(3))
@@ -335,7 +374,7 @@ class AutoMountTests(unittest.TestCase):
         accel = (0.06, -0.10, 0.9927)
         gyro = (-0.7, 0.2, 0.01)
         # Boxes unticked: offset/bias stay off and zero even though data given.
-        off = build_auto_mapping(18, "FRONT", "TOP", "FLU", accel_case=accel,
+        off = build_auto_mapping(18, "FRONT", "TOP", "FLU", accel_sensor=accel,
                                  use_manual_offset=False,
                                  use_manual_gyro_bias=False, gyro_bias=gyro)
         self.assertFalse(off.use_manual_offset)
@@ -345,7 +384,7 @@ class AutoMountTests(unittest.TestCase):
         self.assertEqual(off.gyro_x_bias, 0.0)
 
         # Boxes ticked: values auto-filled.
-        on = build_auto_mapping(18, "FRONT", "TOP", "FLU", accel_case=accel,
+        on = build_auto_mapping(18, "FRONT", "TOP", "FLU", accel_sensor=accel,
                                 use_manual_offset=True,
                                 use_manual_gyro_bias=True, gyro_bias=gyro)
         self.assertTrue(on.use_manual_offset)
@@ -359,7 +398,7 @@ class AutoMountTests(unittest.TestCase):
         base = build_minimal_rxc()
         accel = (0.02, 0.03, 0.999)
         mapping = build_auto_mapping(18, "LEFT", "TOP", "FLU",
-                                     accel_case=accel, use_manual_offset=True)
+                                     accel_sensor=accel, use_manual_offset=True)
         patched, parsed = patch_imu_mapping(base, mapping)
         self.assertTrue(parsed["checksums_ok"])
         decoded = parsed["imu"]

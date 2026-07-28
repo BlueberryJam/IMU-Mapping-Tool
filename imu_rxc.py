@@ -476,12 +476,14 @@ def transform_vec(m: tuple[tuple[float, ...], ...],
 def remapped_accel_to_case(mapping: ImuMapping,
                            accel: tuple[float, float, float]
                            ) -> tuple[float, float, float]:
-    """Convert a live USB accelerometer sample into enclosure/case coordinates.
+    """Rotate an *output-frame* accel vector back into enclosure/case coords.
 
-    The logger streams in its *output* frame: face remapping plus any enabled
-    manual offsets. Undo both (via mapping_preview_matrix) so detect_mount_up
-    and mesh pose see case gravity. DEFAULT faces with offsets off leave the
-    sample unchanged (identity preview).
+    Pure matrix inverse of the face remap + manual offsets. NOTE: it must NOT
+    be applied to the live USB accelerometer stream -- that stream is the RAW
+    sensor/body frame and is unaffected by the face remap (bench-verified:
+    changing Z Plus Face with the unit still left Accel Z at +1 g). Kept for
+    RXC-file samples that really are in the output frame, and exercised by the
+    round-trip tests. DEFAULT faces with offsets off give an identity preview.
     """
     return transform_vec(mapping_preview_matrix(mapping), accel)
 
@@ -561,7 +563,7 @@ def detect_mount_up(accel_case: tuple[float, float, float]) -> MountDetection:
 
 
 def level_offset(x_plus_face: str, z_plus_face: str, frame: str,
-                 accel_case: tuple[float, float, float]
+                 accel_sensor: tuple[float, float, float]
                  ) -> tuple[float, float, float]:
     """Residual (roll, pitch, yaw) offsets in degrees to make the remapped
     frame read level, given the real (tilted) mounting.
@@ -571,14 +573,19 @@ def level_offset(x_plus_face: str, z_plus_face: str, frame: str,
     vehicle reads pitch=roll=0 after the remap. Yaw is unobservable from gravity
     (no heading reference) and is always 0.
 
-    NOTE: sign convention matches mapping_preview_matrix() -- verified there in
-    tests (level_offset then re-level reads flat). Confirm against a live device
-    before trusting the absolute sign the firmware expects.
+    ``accel_sensor`` must be in the RAW sensor/body frame the firmware applies
+    Manual Offset in (the live USB accel stream). Do NOT pass a host-side
+    mesh/case vector after MODEL_ROTATION -- on the AIR that is Rz(-90°) from
+    the chip, and computing the offset there swaps roll and pitch into the
+    values the logger needs (Orient stays tilted after Apply).
+
+    Sign convention matches mapping_preview_matrix() / the firmware Orient
+    channels (level_offset then re-project reads flat).
     """
     tmp = ImuMapping(uid=0, x_plus_face=x_plus_face, z_plus_face=z_plus_face,
                      frame=frame)
-    m = remapped_to_case_matrix(tmp)            # cols = output axes in case
-    a = _vec_normalize(accel_case)
+    m = remapped_to_case_matrix(tmp)            # cols = output axes in sensor
+    a = _vec_normalize(accel_sensor)
     # case -> output components: g_out = M^T @ a
     gx = m[0][0] * a[0] + m[1][0] * a[1] + m[2][0] * a[2]
     gy = m[0][1] * a[0] + m[1][1] * a[1] + m[2][1] * a[2]
@@ -592,7 +599,7 @@ def level_offset(x_plus_face: str, z_plus_face: str, frame: str,
 
 def build_auto_mapping(uid: int, forward_face: str, up_face: str, frame: str,
                        *,
-                       accel_case: tuple[float, float, float] | None = None,
+                       accel_sensor: tuple[float, float, float] | None = None,
                        use_manual_offset: bool = False,
                        use_manual_gyro_bias: bool = False,
                        gyro_bias: tuple[float, float, float] | None = None,
@@ -605,11 +612,16 @@ def build_auto_mapping(uid: int, forward_face: str, up_face: str, frame: str,
     Manual offset and gyro bias are ONLY computed when their flags are set, so
     an unticked box leaves those fields off/zero, exactly as the untouched
     device had them. `gyro_bias` is the stationary gyro mean (deg/s).
+
+    ``accel_sensor`` is the RAW USB accelerometer sample (sensor/body frame the
+    firmware applies Manual Offset in). Do not pass the host mesh/case vector
+    after MODEL_ROTATION -- on AIR that swaps roll/pitch. Face detection
+    (detect_mount_up) still uses the mesh/case frame separately.
     """
     roll = pitch = yaw = 0.0
-    if use_manual_offset and accel_case is not None:
+    if use_manual_offset and accel_sensor is not None:
         roll, pitch, yaw = level_offset(forward_face, up_face, frame,
-                                        accel_case)
+                                        accel_sensor)
     gx = gy = gz = 0.0
     if use_manual_gyro_bias and gyro_bias is not None:
         gx, gy, gz = gyro_bias

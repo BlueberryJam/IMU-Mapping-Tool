@@ -7,6 +7,8 @@ the current axis mapping is visible at a glance.
 Self-contained and dependency-free (pure Python + tkinter, no numpy/matplotlib)
 so it can be lifted into an embedded 32-bit window later.
 
+![ReXgen Orientation Viewer](assets/viewer_screenshot.png)
+
 ## Run it
 
 Double-click **`run_viewer.bat`**, or:

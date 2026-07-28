@@ -509,6 +509,8 @@ class Renderer:
              show_axes: bool = True, gravity: Vec3 | None = None,
              show_grid: bool = True, show_ublox_axes: bool = False,
              axis_basis: Mat3 | None = None,
+             world_triad_basis: Mat3 | None = None,
+             axis_forward_face: str | None = None,
              show_arcs: bool = False,
              attitude_angles: tuple | None = None,
              show_nav_cube: bool = True) -> None:
@@ -520,7 +522,7 @@ class Renderer:
         if show_arcs and attitude_angles is not None:
             self._draw_rotation_arcs(attitude_angles, width, height)
         if show_axes:
-            self._draw_world_triad(width, height)
+            self._draw_world_triad(width, height, world_triad_basis)
 
         matrix = mat_mul(self.view, attitude)
         world = [transform(matrix, v) for v in mesh.verts]
@@ -564,7 +566,8 @@ class Renderer:
             self._draw_decal(mesh.decal, matrix, width, height)
 
         if show_axes:
-            self._draw_axes(matrix, width, height, axis_basis)
+            self._draw_axes(matrix, width, height, axis_basis,
+                            axis_forward_face)
             if show_ublox_axes:
                 self._draw_ublox_axes(matrix, width, height)
         if gravity is not None:
@@ -719,15 +722,26 @@ class Renderer:
                     best_depth, best = depth, corner
         return best
 
-    def _draw_world_triad(self, width: int, height: int) -> None:
-        """Fixed FWD/LEFT/UP reference at the nearest grid corner."""
+    def _draw_world_triad(self, width: int, height: int,
+                          triad_basis: Mat3 | None = None) -> None:
+        """FWD/LEFT/UP reference at the nearest grid corner.
+
+        Rotated by triad_basis (face remap + chip rotation + manual level
+        offset -- same as the body arrows) so corner FWD matches configured
+        device +X after auto-level. Stays fixed against live attitude; falls
+        back to grid axes with no mapping. The nav cube is separate and
+        unaffected.
+        """
         origin = self._nearest_grid_corner()
         length = 0.55
-        axes = (
+        axes = [
             ((length, 0.0, 0.0), self.AXIS_X, "FWD"),
             ((0.0, length, 0.0), self.AXIS_Y, "LEFT"),
             ((0.0, 0.0, length), self.AXIS_Z, "UP"),
-        )
+        ]
+        if triad_basis is not None:
+            axes = [(transform(triad_basis, v), colour, label)
+                    for v, colour, label in axes]
         for vec, colour, label in axes:
             tip = (origin[0] + vec[0], origin[1] + vec[1], origin[2] + vec[2])
             _a, b = self._line3(origin, tip, width, height, colour,
@@ -865,12 +879,18 @@ class Renderer:
                 font=("Consolas", 9, "bold"))
 
     def _draw_axes(self, matrix: Mat3, width: int, height: int,
-                   axis_basis: Mat3 | None = None) -> None:
+                   axis_basis: Mat3 | None = None,
+                   axis_forward_face: str | None = None) -> None:
         """IMU-frame axes in body space (remapped when axis_basis is set)."""
         basis = axis_basis or IDENTITY
         origin = self.project(transform(matrix, (0, 0, 0)), width, height)
+        x_label = "+X"
+        if axis_basis is not None and axis_forward_face is not None:
+            # See gl_render: name the exit face so "FWD (LEFT)" is not misread
+            # as the LEFT world direction.
+            x_label = f"+X = FWD (out {axis_forward_face} face)"
         axes = (
-            ((2.0, 0, 0), self.AXIS_X, "+X"),
+            ((2.0, 0, 0), self.AXIS_X, x_label),
             ((0, 1.6, 0), self.AXIS_Y, "+Y"),
             ((0, 0, 1.4), self.AXIS_Z, "+Z"),
         )

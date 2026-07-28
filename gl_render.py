@@ -159,6 +159,12 @@ class GLView(OpenGLFrame):
         self.attitude_matrix = None
         # Optional IMU remapping basis for the coloured XYZ triad only.
         self.axis_basis = None
+        # Corner FWD/LEFT/UP triad: same leveled basis as the body arrows
+        # (face remap + manual offset) so both agree after auto-level.
+        self.world_triad_basis = None
+        # When a forward face is configured, tag the +X arrow so the axis that
+        # moves with the remap is the one that reads "forward".
+        self.axis_forward_face = None
         self.show_arcs = True
         self.show_grid = True
         self.show_axes = True
@@ -313,6 +319,19 @@ class GLView(OpenGLFrame):
         """
         self.axis_basis = matrix
 
+    def set_world_triad_basis(self, matrix) -> None:
+        """Basis for the corner FWD/LEFT/UP reference.
+
+        Same matrix as the body arrows (face remap + manual level offset) so
+        the corner FWD matches configured +X after auto-level. None keeps it
+        aligned to the fixed world axes.
+        """
+        self.world_triad_basis = matrix
+
+    def set_axis_forward_face(self, face) -> None:
+        """Enclosure face configured as forward (+X); None hides the FWD tag."""
+        self.axis_forward_face = face
+
     def set_gravity(self, vector) -> None:
         self.gravity = vector
 
@@ -451,6 +470,15 @@ class GLView(OpenGLFrame):
             glRotatef(yaw, 0.0, 0.0, 1.0)
             glRotatef(-pitch, 0.0, 1.0, 0.0)
             glRotatef(roll, 1.0, 0.0, 0.0)
+
+        # The enclosure mesh has MODEL_ROTATION baked into its vertices
+        # (_prepare_geometry) -- the chip-mounting offset, -90 deg about Z on
+        # the AIR. The cube is drawn from raw FACE_VECTORS, so without the same
+        # rotation its faces sit 90 deg off from the mesh and the body arrows on
+        # the AIR (the ReXgen 2 is identity, so it was never visible there).
+        rot = _rotation_matrix(self.model_rotation)
+        if rot is not None:
+            self._mult_matrix(rot)
 
         glClear(GL_DEPTH_BUFFER_BIT)
         glEnable(GL_DEPTH_TEST)
@@ -666,7 +694,13 @@ class GLView(OpenGLFrame):
         # "X FWD" / "Z UP" are only true at rest -- once the device is pitched
         # they contradict the geometry the user is looking at. The nominal
         # meaning lives in the fixed world triad instead.
-        raw = (((2.0, 0, 0), self.AXIS_X, "+X"),
+        x_label = "+X"
+        if self.axis_basis is not None and self.axis_forward_face is not None:
+            # +X is the designated forward/travel axis; the face in parens is
+            # the enclosure face it exits, not a world direction. Spelling out
+            # "... face" stops it reading as "forward = LEFT direction".
+            x_label = f"+X = FWD (out {self.axis_forward_face} face)"
+        raw = (((2.0, 0, 0), self.AXIS_X, x_label),
                ((0, 1.6, 0), self.AXIS_Y, "+Y"),
                ((0, 0, 1.4), self.AXIS_Z, "+Z"))
         axes = []
@@ -757,18 +791,28 @@ class GLView(OpenGLFrame):
         return best
 
     def _draw_world_triad(self) -> None:
-        """Small FIXED reference triad, parked below the model.
+        """Small reference triad, parked below the model.
 
-        The axis arrows on the body move with the device, which is the point --
-        but that leaves nothing showing which way the world actually is. This
-        triad never rotates, so "FWD" and "UP" here are always true and the
-        body axes can be read against them.
+        FWD/LEFT/UP use the same leveled basis as the body arrows (face remap +
+        manual offset), so corner FWD matches device +X after auto-level. It
+        does NOT follow live attitude -- a stable reference while the body
+        arrows swing with the device; the two coincide at the rest pose. With
+        no mapping it falls back to true grid FWD/LEFT/UP. (The nav cube is
+        separate and unaffected -- it still indicates the six device faces.)
         """
         origin = self._nearest_grid_corner()
         length = 0.55
-        axes = (((length, 0, 0), self.AXIS_X, "FWD"),
+        axes = [((length, 0, 0), self.AXIS_X, "FWD"),
                 ((0, length, 0), self.AXIS_Y, "LEFT"),
-                ((0, 0, length), self.AXIS_Z, "UP"))
+                ((0, 0, length), self.AXIS_Z, "UP")]
+        m = self.world_triad_basis
+        if m is not None:
+            axes = [
+                ((m[0][0] * v[0] + m[0][1] * v[1] + m[0][2] * v[2],
+                  m[1][0] * v[0] + m[1][1] * v[1] + m[1][2] * v[2],
+                  m[2][0] * v[0] + m[2][1] * v[1] + m[2][2] * v[2]),
+                 colour, label)
+                for v, colour, label in axes]
 
         glDisable(GL_LIGHTING)
         glLineWidth(2.0)
