@@ -7,6 +7,10 @@ the bytes between the faces and the frame (see IMU_LAYOUT).
 
 Only the Configuration GUID and the IMU_CONFIGURATION block are modified;
 checksums are recalculated; any stray byte change is rejected.
+
+Configs that already stream IMU producers but lack an IMU_CONFIGURATION
+block (common on EDR XMLs) get a default block appended via
+ensure_imu_mapping_block() so face/frame remapping can be sent.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ import hashlib
 import math
 import struct
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Iterable
 
@@ -180,6 +184,76 @@ def _fix_checksum(data: bytearray, block: RxcBlock) -> None:
 
 def find_imu_block(blocks: list[RxcBlock]) -> RxcBlock | None:
     return next((b for b in blocks if b.block_type == BLOCK_IMU), None)
+
+
+def _next_free_uid(blocks: list[RxcBlock]) -> int:
+    """Pick a UID that does not collide with any existing RXC block."""
+    used = {b.uid for b in blocks}
+    candidate = (max(used) + 1) if used else 44
+    while candidate in used or candidate == 0:
+        candidate += 1
+    return candidate
+
+
+def build_imu_configuration_block(mapping: ImuMapping) -> bytes:
+    """Serialize one v1 IMU_CONFIGURATION block (type 44, length 39)."""
+    validate_mapping(mapping)
+    imu = bytearray(IMU_MIN_LENGTH)
+    struct.pack_into("<HHHH", imu, 0, BLOCK_IMU, 1, IMU_MIN_LENGTH, mapping.uid)
+    imu[IMU_OFF_PHYS] = 0
+    imu[IMU_OFF_XFACE] = FACE_CODES[mapping.x_plus_face]
+    imu[IMU_OFF_ZFACE] = FACE_CODES[mapping.z_plus_face]
+    _write_bool(imu, IMU_OFF_USE_OFFSET, mapping.use_manual_offset)
+    _write_f32(imu, IMU_OFF_ROLL, mapping.roll_offset)
+    _write_f32(imu, IMU_OFF_PITCH, mapping.pitch_offset)
+    _write_f32(imu, IMU_OFF_YAW, mapping.yaw_offset)
+    _write_bool(imu, IMU_OFF_USE_BIAS, mapping.use_manual_gyro_bias)
+    _write_f32(imu, IMU_OFF_GYRO_X, mapping.gyro_x_bias)
+    _write_f32(imu, IMU_OFF_GYRO_Y, mapping.gyro_y_bias)
+    _write_f32(imu, IMU_OFF_GYRO_Z, mapping.gyro_z_bias)
+    imu[IMU_OFF_FRAME] = FRAME_CODES[mapping.frame]
+    imu[IMU_MIN_LENGTH - 1] = sum(imu[:IMU_MIN_LENGTH - 1]) & 0xFF
+    return bytes(imu)
+
+
+def ensure_imu_mapping_block(
+        data: bytes,
+        mapping: ImuMapping | None = None,
+) -> tuple[bytes, ImuMapping, bool]:
+    """Guarantee an IMU_CONFIGURATION block is present in the RXC.
+
+    Returns ``(rxc_bytes, mapping, injected)``. If a usable block already
+    exists, ``injected`` is False and the decoded mapping is returned.
+    Otherwise a default (or caller-supplied) block is appended.
+    """
+    blocks = walk_rxc(data)
+    existing = find_imu_block(blocks)
+    if existing is not None:
+        decoded = decode_imu_mapping(data, existing)
+        if decoded is None:
+            raise ValueError(
+                f"IMU_CONFIGURATION block at offset {existing.offset} "
+                "is present but unreadable")
+        return data, decoded, False
+
+    used = {b.uid for b in blocks}
+    if mapping is None:
+        mapping = ImuMapping(
+            uid=_next_free_uid(blocks),
+            x_plus_face="DEFAULT",
+            z_plus_face="DEFAULT",
+            frame="FLU",
+        )
+    elif mapping.uid in used:
+        mapping = replace(mapping, uid=_next_free_uid(blocks))
+
+    out = data + build_imu_configuration_block(mapping)
+    # Validate the extended stream still walks cleanly.
+    walk_rxc(out)
+    decoded = decode_imu_mapping(out)
+    if decoded is None:
+        raise AssertionError("injected IMU_CONFIGURATION block failed to decode")
+    return out, decoded, True
 
 
 def _read_bool(data: bytes, off: int) -> bool:
@@ -423,6 +497,17 @@ def orientation_basis(x_plus: str, z_plus: str,
     return (x, y, z)
 
 
+def remap_active(mapping: ImuMapping) -> bool:
+    """True when the logger is actually remapping axes for this mapping.
+
+    Either face DEFAULT means no remap (see orientation_basis), and the device
+    then streams raw chip axes rather than face-derived ones -- which decides
+    how the host must convert the live accel. Not a display detail.
+    """
+    return (mapping.x_plus_face != "DEFAULT"
+            and mapping.z_plus_face != "DEFAULT")
+
+
 def _mat_mul(a: tuple[tuple[float, ...], ...],
              b: tuple[tuple[float, ...], ...]) -> tuple[tuple[float, ...], ...]:
     """3x3 multiply matching mesh3d.mat_mul (row-major)."""
@@ -478,12 +563,15 @@ def remapped_accel_to_case(mapping: ImuMapping,
                            ) -> tuple[float, float, float]:
     """Rotate an *output-frame* accel vector back into enclosure/case coords.
 
-    Pure matrix inverse of the face remap + manual offsets. NOTE: it must NOT
-    be applied to the live USB accelerometer stream -- that stream is the RAW
-    sensor/body frame and is unaffected by the face remap (bench-verified:
-    changing Z Plus Face with the unit still left Accel Z at +1 g). Kept for
-    RXC-file samples that really are in the output frame, and exercised by the
-    round-trip tests. DEFAULT faces with offsets off give an identity preview.
+    Pure matrix inverse of the face remap + manual offsets. The live USB
+    accelerometer stream IS an output-frame vector -- the logger remaps those
+    channels, not just Orient -- so the viewer applies this to the stream
+    before posing the mesh or detecting the mount.
+
+    An earlier note here claimed the opposite, from a bench check that changed
+    Z Plus Face while X Plus Face stayed DEFAULT. Either face DEFAULT disables
+    the remap (see orientation_basis), so that check could not have moved the
+    stream. DEFAULT faces with offsets off give an identity preview.
     """
     return transform_vec(mapping_preview_matrix(mapping), accel)
 
@@ -575,9 +663,9 @@ def level_offset(x_plus_face: str, z_plus_face: str, frame: str,
 
     ``accel_sensor`` must be in the RAW sensor/body frame the firmware applies
     Manual Offset in (the live USB accel stream). Do NOT pass a host-side
-    mesh/case vector after MODEL_ROTATION -- on the AIR that is Rz(-90°) from
-    the chip, and computing the offset there swaps roll and pitch into the
-    values the logger needs (Orient stays tilted after Apply).
+    enclosure/case vector -- on the AIR the case is Rz(-90°) from the chip
+    (viewer.CHIP_MOUNT), and computing the offset there swaps roll and pitch
+    in the values the logger needs (Orient stays tilted after Apply).
 
     Sign convention matches mapping_preview_matrix() / the firmware Orient
     channels (level_offset then re-project reads flat).
@@ -614,9 +702,9 @@ def build_auto_mapping(uid: int, forward_face: str, up_face: str, frame: str,
     device had them. `gyro_bias` is the stationary gyro mean (deg/s).
 
     ``accel_sensor`` is the RAW USB accelerometer sample (sensor/body frame the
-    firmware applies Manual Offset in). Do not pass the host mesh/case vector
-    after MODEL_ROTATION -- on AIR that swaps roll/pitch. Face detection
-    (detect_mount_up) still uses the mesh/case frame separately.
+    firmware applies Manual Offset in). Do not pass the host enclosure/case
+    vector -- on AIR that swaps roll/pitch (viewer.CHIP_MOUNT). Face detection
+    (detect_mount_up) still uses the enclosure frame separately.
     """
     roll = pitch = yaw = 0.0
     if use_manual_offset and accel_sensor is not None:
@@ -669,8 +757,14 @@ def compose_attitude(base: tuple[tuple[float, ...], ...],
 
 def patch_imu_mapping(base: bytes, mapping: ImuMapping,
                       identity: str = "imu-mapping-tool") -> tuple[bytes, dict]:
-    """Patch only Config GUID, IMU mapping fields, and their checksums."""
+    """Patch Config GUID + IMU mapping fields (injecting the block if absent)."""
     validate_mapping(mapping)
+    # EDR-style configs often lack IMU_CONFIGURATION; append a default first.
+    # After this, base always contains a patchable block and length is stable.
+    base, ensured, _injected = ensure_imu_mapping_block(base, mapping)
+    if ensured.uid != mapping.uid:
+        mapping = replace(mapping, uid=ensured.uid)
+
     blocks = walk_rxc(base)
     cfg = next(b for b in blocks if b.block_type == BLOCK_CONFIG)
     imu = find_imu_block(blocks)
@@ -791,21 +885,7 @@ def build_minimal_rxc(mapping: ImuMapping | None = None,
         for angle_code, block_uid in enumerate(attitude):
             parts.append(_orient_block(block_uid, angle_code))
 
-    imu = bytearray(IMU_MIN_LENGTH)
-    struct.pack_into("<HHHH", imu, 0, BLOCK_IMU, 1, IMU_MIN_LENGTH, mapping.uid)
-    imu[IMU_OFF_PHYS] = 0
-    imu[IMU_OFF_XFACE] = FACE_CODES[mapping.x_plus_face]
-    imu[IMU_OFF_ZFACE] = FACE_CODES[mapping.z_plus_face]
-    _write_bool(imu, IMU_OFF_USE_OFFSET, mapping.use_manual_offset)
-    _write_f32(imu, IMU_OFF_ROLL, mapping.roll_offset)
-    _write_f32(imu, IMU_OFF_PITCH, mapping.pitch_offset)
-    _write_f32(imu, IMU_OFF_YAW, mapping.yaw_offset)
-    _write_bool(imu, IMU_OFF_USE_BIAS, mapping.use_manual_gyro_bias)
-    _write_f32(imu, IMU_OFF_GYRO_X, mapping.gyro_x_bias)
-    _write_f32(imu, IMU_OFF_GYRO_Y, mapping.gyro_y_bias)
-    _write_f32(imu, IMU_OFF_GYRO_Z, mapping.gyro_z_bias)
-    imu[IMU_OFF_FRAME] = FRAME_CODES[mapping.frame]
-    imu[IMU_MIN_LENGTH - 1] = sum(imu[:IMU_MIN_LENGTH - 1]) & 0xFF
-    parts.append(bytes(imu))
+    imu = build_imu_configuration_block(mapping)
+    parts.append(imu)
 
     return b"".join(parts)

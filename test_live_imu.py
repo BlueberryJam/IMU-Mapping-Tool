@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import queue
 import struct
 import unittest
 
+import viewer
 from live_imu import BUF_SIZE, DecodeResult, decode_buffer
 
 
@@ -103,6 +105,37 @@ class DecodeBufferTests(unittest.TestCase):
 
     def test_buf_size_is_enlarged(self):
         self.assertGreaterEqual(BUF_SIZE, 4096)
+
+
+class PollerStopNeverRaises(unittest.TestCase):
+    """Send stops the poller to free the USB handle before pushing a config.
+
+    Python 3.14 raises RuntimeError off a dead thread handle. When that
+    escaped stop(), the send died before scheduling the push: stream already
+    stopped, panel left disabled, nothing in the log but a console traceback.
+    Bench symptom was "clicked Send and it froze the USB connection".
+    """
+
+    def _poller(self, failing: str):
+        p = viewer.Poller(dll=None, out=queue.Queue())
+
+        def boom(*_args, **_kwargs):
+            raise RuntimeError("Failed joining thread")
+
+        setattr(p, failing, boom)
+        if failing == "join":
+            p.is_alive = lambda: True     # force stop() as far as the join
+        return p
+
+    def test_dead_handle_on_is_alive(self):
+        poller = self._poller("is_alive")
+        poller.stop(join_timeout=0.01)             # must not raise
+        self.assertTrue(poller._stop.is_set())
+
+    def test_dead_handle_on_join(self):
+        poller = self._poller("join")
+        poller.stop(join_timeout=0.01)             # must not raise
+        self.assertTrue(poller._stop.is_set())
 
 
 if __name__ == "__main__":

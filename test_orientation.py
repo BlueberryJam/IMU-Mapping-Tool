@@ -26,7 +26,9 @@ import math
 import unittest
 
 import mesh3d as m
-from viewer import gravity_angles, unwrap_pitch_roll, continuous_gravity_angles
+from imu_rxc import ImuMapping
+from viewer import (CHIP_MOUNT, accel_stream_to_case, continuous_gravity_angles,
+                    gravity_angles, unwrap_pitch_roll)
 
 try:
     import gl_render
@@ -143,6 +145,57 @@ class RotationArcs(unittest.TestCase):
                       "pitch arc basis changed; re-verify against the model")
         self.assertIn("(roll, (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)", source,
                       "roll arc basis changed; re-verify against the model")
+
+
+class StreamToCaseFrame(unittest.TestCase):
+    """The live accel must reach the enclosure frame however it was configured.
+
+    The logger transforms the stream two different ways, and the mesh is drawn
+    in the enclosure frame, so getting either case wrong tilts the model by
+    90 or 180 degrees while the device sits still. Both cases below are
+    measured values from REX03_A1_B014_SN0004248 (fw 3.89.10 RC).
+    """
+
+    AIR = CHIP_MOUNT["air"]
+    BACK_RIGHT = ImuMapping(uid=67, x_plus_face="BACK", z_plus_face="RIGHT",
+                            frame="FLU")
+    DEFAULTS = ImuMapping(uid=67, x_plus_face="DEFAULT",
+                          z_plus_face="DEFAULT", frame="FLU")
+
+    def test_remapped_stream_reaches_the_enclosure_frame(self):
+        """Flat with BACK/RIGHT: 1 g on -Y in, 1 g on +Z out."""
+        case = accel_stream_to_case((-0.0090, -1.0150, -0.0217),
+                                    self.BACK_RIGHT, self.AIR)
+        self.assertAlmostEqual(case[2], 1.015, places=3)
+        self.assertLess(max(abs(case[0]), abs(case[1])), 0.05)
+
+    def test_default_stream_still_needs_the_chip_mount(self):
+        """Flat with DEFAULT: raw chip axes, already 1 g on +Z."""
+        case = accel_stream_to_case((-0.0168, 0.0059, 1.0153),
+                                    self.DEFAULTS, self.AIR)
+        self.assertAlmostEqual(case[2], 1.015, places=3)
+        self.assertLess(max(abs(case[0]), abs(case[1])), 0.05)
+
+    def test_default_connector_lift_tilts_the_front_face(self):
+        """Lifting the connector must tilt FRONT (+X), not LEFT (+Y).
+
+        With DEFAULT the logger streams chip axes, and the AIR's chip sits
+        -90 deg about Z from the box: the connector end reads on Accel +Y.
+        Skipping CHIP_MOUNT here is exactly the "lift the connector and the
+        left side rises" report from the bench.
+        """
+        tilt = math.radians(30.0)
+        chip = (0.0, math.sin(tilt), math.cos(tilt))   # connector end lifted
+        case = accel_stream_to_case(chip, self.DEFAULTS, self.AIR)
+        self.assertAlmostEqual(case[0], math.sin(tilt), places=6)  # FRONT
+        self.assertAlmostEqual(case[1], 0.0, places=6)             # not LEFT
+
+    def test_rexgen2_stream_is_untouched_when_not_remapped(self):
+        """No mount on the ReXgen 2: chip and enclosure already agree."""
+        sample = (0.12, -0.34, 0.93)
+        self.assertEqual(
+            accel_stream_to_case(sample, self.DEFAULTS, CHIP_MOUNT["rexgen2"]),
+            sample)
 
 
 class GravityAttitude(unittest.TestCase):

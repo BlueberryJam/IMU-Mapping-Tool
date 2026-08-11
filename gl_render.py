@@ -471,15 +471,10 @@ class GLView(OpenGLFrame):
             glRotatef(-pitch, 0.0, 1.0, 0.0)
             glRotatef(roll, 1.0, 0.0, 0.0)
 
-        # The enclosure mesh has MODEL_ROTATION baked into its vertices
-        # (_prepare_geometry) -- the chip-mounting offset, -90 deg about Z on
-        # the AIR. The cube is drawn from raw FACE_VECTORS, so without the same
-        # rotation its faces sit 90 deg off from the mesh and the body arrows on
-        # the AIR (the ReXgen 2 is identity, so it was never visible there).
-        rot = _rotation_matrix(self.model_rotation)
-        if rot is not None:
-            self._mult_matrix(rot)
-
+        # No MODEL_ROTATION here. FACE_VECTORS are already in the case frame,
+        # and _prepare_geometry rotates the enclosure mesh INTO that frame --
+        # applying it again turned the cube with the mesh instead of against
+        # it, which is what let a 180 deg mesh error hide on the AIR.
         glClear(GL_DEPTH_BUFFER_BIT)
         glEnable(GL_DEPTH_TEST)
         glDisable(GL_LIGHTING)

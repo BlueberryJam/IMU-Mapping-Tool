@@ -10,6 +10,7 @@ from imu_rxc import (
     DEFAULT_X_FACE,
     DEFAULT_Y_FACE,
     DEFAULT_Z_FACE,
+    IMU_MIN_LENGTH,
     ImuMapping,
     build_auto_mapping,
     build_minimal_rxc,
@@ -18,6 +19,7 @@ from imu_rxc import (
     decode_imu_channels,
     decode_imu_mapping,
     detect_mount_up,
+    ensure_imu_mapping_block,
     inspect_rxc,
     level_offset,
     mapping_preview_matrix,
@@ -218,6 +220,52 @@ class ImuRxcTests(unittest.TestCase):
         # walk_rxc requires trailing check — build a lone config that walks.
         self.assertIsNone(decode_imu_mapping(cfg_only))
 
+    def test_ensure_injects_imu_block(self):
+        full = build_minimal_rxc()
+        blocks = walk_rxc(full)
+        cfg_only = full[:blocks[0].length]
+        self.assertIsNone(decode_imu_mapping(cfg_only))
+
+        extended, mapping, injected = ensure_imu_mapping_block(cfg_only)
+        self.assertTrue(injected)
+        self.assertEqual(mapping.x_plus_face, "DEFAULT")
+        self.assertEqual(mapping.z_plus_face, "DEFAULT")
+        self.assertEqual(mapping.frame, "FLU")
+        self.assertEqual(len(extended), len(cfg_only) + IMU_MIN_LENGTH)
+        self.assertIsNotNone(decode_imu_mapping(extended))
+
+        # Second call is a no-op.
+        again, mapping2, injected2 = ensure_imu_mapping_block(extended)
+        self.assertFalse(injected2)
+        self.assertEqual(again, extended)
+        self.assertEqual(mapping2.uid, mapping.uid)
+
+    def test_patch_injects_then_writes_faces(self):
+        full = build_minimal_rxc()
+        cfg_only = full[:walk_rxc(full)[0].length]
+        target = ImuMapping(
+            uid=1, x_plus_face="FRONT", z_plus_face="TOP", frame="FRD")
+        patched, parsed = patch_imu_mapping(cfg_only, target)
+        self.assertGreater(len(patched), len(cfg_only))
+        decoded = parsed["imu"]
+        self.assertEqual(decoded.x_plus_face, "FRONT")
+        self.assertEqual(decoded.z_plus_face, "TOP")
+        self.assertEqual(decoded.frame, "FRD")
+        # Round-trip decode from bytes.
+        self.assertEqual(decode_imu_mapping(patched).summary(),
+                         "FRONT/TOP/FRD")
+
+    def test_ensure_avoids_uid_collision(self):
+        # Config uid is 1 in build_minimal — inject must not reuse it.
+        full = build_minimal_rxc()
+        cfg_only = full[:walk_rxc(full)[0].length]
+        clash = ImuMapping(
+            uid=1, x_plus_face="LEFT", z_plus_face="TOP", frame="FLU")
+        _data, mapping, injected = ensure_imu_mapping_block(cfg_only, clash)
+        self.assertTrue(injected)
+        self.assertNotEqual(mapping.uid, 1)
+        self.assertEqual(mapping.x_plus_face, "LEFT")
+
 
     def test_mappings_match(self):
         a = ImuMapping(uid=1, x_plus_face="FRONT", z_plus_face="TOP",
@@ -290,16 +338,48 @@ class AutoMountTests(unittest.TestCase):
         self.assertAlmostEqual(gy, 0.0, places=4)
         self.assertAlmostEqual(gz, 1.0, places=4)     # +Z up for FLU
 
-    def test_level_offset_from_mesh_frame_swaps_roll_pitch_on_air(self):
-        """AIR: host mesh uses Rz(-90°); firmware offsets use raw chip accel.
+    def test_live_stream_carries_the_face_remap(self):
+        """A flat logger streams 1 g on -Y when configured BACK/RIGHT.
 
-        Computing the offset from the mesh/case vector puts the correction in
-        roll; the logger needs it in pitch. Live symptom: Orient ROLL/PITCH
+        Measured on REX03_A1_B014_SN0004248 (fw 3.89.10 RC) lying flat on the
+        bench with BACK/RIGHT/FLU on the device. A board-mounted chip cannot
+        read -1 g on Y with the board horizontal, so the remap is applied to
+        the accel channels, not only to Orient. Live symptom: the mesh was
+        drawn standing on its side while the device sat flat.
+        """
+        streamed = (-0.0090, -1.0150, -0.0217)
+        on_device = ImuMapping(uid=67, x_plus_face="BACK",
+                               z_plus_face="RIGHT", frame="FLU")
+        self.assertEqual(detect_mount_up(streamed).up_face, "RIGHT")
+
+        case = remapped_accel_to_case(on_device, streamed)
+        self.assertAlmostEqual(case[2], 1.015, places=3)   # flat: gravity on +Z
+        self.assertLess(abs(case[0]), 0.05)
+        self.assertLess(abs(case[1]), 0.05)
+        self.assertEqual(detect_mount_up(case).up_face, "TOP")
+
+    def test_default_face_disables_the_remap(self):
+        """Why the original bench check was invalid.
+
+        It changed Z Plus Face only, leaving X Plus Face at DEFAULT. Mixed
+        DEFAULT means no remap at all, so the stream could not move and the
+        tool concluded the remap never reaches the accel channels.
+        """
+        flat = (0.0, 0.0, 1.0)
+        mixed = ImuMapping(uid=1, x_plus_face="DEFAULT", z_plus_face="RIGHT",
+                           frame="FLU")
+        self.assertEqual(remapped_accel_to_case(mixed, flat), flat)
+
+    def test_level_offset_from_mesh_frame_swaps_roll_pitch_on_air(self):
+        """AIR: the enclosure is Rz(-90°) from the chip; offsets use the chip.
+
+        Computing the offset from the enclosure/case vector puts the correction
+        in roll; the logger needs it in pitch. Live symptom: Orient ROLL/PITCH
         both stay ~±tilt after Apply. Offset from raw flattens Orient.
         """
         tilt = math.radians(6.5)
         raw = (-math.sin(tilt), 0.0, math.cos(tilt))   # Accel X ≈ -0.11
-        # MODEL_ROTATION["air"] = (0, 0, -90)
+        # viewer.CHIP_MOUNT["air"] = (0, 0, -90)
         rz = math.radians(-90.0)
         c, s = math.cos(rz), math.sin(rz)
         case = (c * raw[0] - s * raw[1], s * raw[0] + c * raw[1], raw[2])

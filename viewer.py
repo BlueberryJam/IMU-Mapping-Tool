@@ -43,8 +43,9 @@ from imu_rxc import (DEFAULT_X_FACE, DEFAULT_Y_FACE, DEFAULT_Z_FACE,
                      FACE_CODES, FRAME_CODES, ImuChannels, ImuMapping,
                      build_auto_mapping, decode_imu_channels,
                      decode_imu_mapping, detect_mount_up,
-                     mapping_preview_matrix, mappings_match, patch_imu_mapping,
-                     resolved_faces, transform_vec,
+                     ensure_imu_mapping_block, mapping_preview_matrix,
+                     mappings_match, patch_imu_mapping, remap_active,
+                     remapped_accel_to_case, resolved_faces, transform_vec,
                      validate_mapping)
 from live_imu import (ChannelStats, LiveSession, name_channels,
                       resolve_attitude, resolve_axes, yaw_uid_from_names)
@@ -77,21 +78,44 @@ MODEL_SEARCH = (
 # connector, +Y across, +Z out of the top face). Dial a value in live with the
 # arrow keys, then record it here.
 MODEL_ROTATION = {
-    # HARDWARE DIFFERENCE, not a modelling artefact: the IMU chip is mounted
-    # on the AIR's PCB rotated -90 deg about Z relative to the ReXgen 2's.
-    # Applied to the enclosure mesh at load AND to live accel when converting
-    # into the mesh body frame after a config pull, so the picture and the
-    # gravity vector stay in the same chip-aligned frame. Reported pitch /
-    # roll / yaw channel values themselves are unchanged.
+    # GEOMETRY ONLY. This rotates the enclosure mesh from the FBX's own axes
+    # into the enclosure/face frame the faces, nav cube and arrows use. It must
+    # NOT be applied to accel: getting to that frame from the stream is
+    # accel_stream_to_case's job, and rotating both sides cancels out, leaving
+    # a mesh that can be wrong with no way to dial it right.
     #
-    # AIR Accel X/Y/Z is the dedicated ICM-20600. Bench flat (logo up) reads
-    # Z~+1, matching Nithin's ICM figure (+Z out of the logo face; -Y toward
-    # the antennas). The Ublox M8U frame on AIR is NOT that stream -- it is
-    # shown as an optional dotted overlay (same X, flipped Y and Z). ReXgen 2
-    # has no Ublox; do not invent a second frame there.
-    "air": (0.0, 0.0, -90.0),
+    # AIR: Air_low.fbx has its long axis on X with BOTH FAKRA at +X (blue -Y,
+    # red +Y) and the vehicle connector at -X. The face frame puts +X at the
+    # connector end (FRONT, same convention as the ReXgen 2), so the model
+    # needs turning end-for-end: 180 deg about Z, which also swaps red/blue.
+    #
+    # The -90 that used to sit here is real but belongs to the chip, not the
+    # FBX -- it is CHIP_MOUNT below. Applied to the mesh it put the model 90
+    # deg out whenever the accel path was right.
+    #
+    # AIR Accel X/Y/Z is the dedicated ICM-20600; bench flat (logo up) reads
+    # Z~+1. The Ublox M8U frame on AIR is NOT that stream -- it is shown as an
+    # optional dotted overlay (same X, flipped Y and Z). ReXgen 2 has no
+    # Ublox; do not invent a second frame there.
+    "air": (0.0, 0.0, 180.0),
     # ReXgen 2 needs no correction -- confirmed by the three-pose test
     # (+X out the ribbed end, +Y left, +Z out the sticker face).
+    "rexgen2": (0.0, 0.0, 0.0),
+}
+
+# Rotation from the IMU CHIP axes into the enclosure/face frame, per model.
+#
+# The logger only applies this when a real face remap is configured. With
+# DEFAULT (or one face DEFAULT) it skips the face pipeline entirely and streams
+# raw chip axes, so the host has to apply the mount itself -- see
+# accel_stream_to_case.
+#
+# AIR: measured on REX03_A1_B014_SN0004248. With DEFAULT set, lifting the
+# connector end tilts Accel +Y, but the connector is the FRONT (+X) face, so
+# the chip sits -90 deg about Z from the enclosure. ReXgen 2: chip and
+# enclosure agree (+X out the ribbed/connector end), so identity.
+CHIP_MOUNT = {
+    "air": (0.0, 0.0, -90.0),
     "rexgen2": (0.0, 0.0, 0.0),
 }
 
@@ -195,17 +219,25 @@ log = logging.getLogger("rexgen.viewer")
 
 def setup_log() -> str:
     """Open a fresh log, discarding the previous run's."""
-    log.setLevel(logging.DEBUG)
-    for handler in list(log.handlers):
-        log.removeHandler(handler)
+    # One FileHandler on the parent logger; viewer + live_imu both propagate.
+    parent = logging.getLogger("rexgen")
+    parent.setLevel(logging.DEBUG)
+    for handler in list(parent.handlers):
+        parent.removeHandler(handler)
         handler.close()
-    # mode="w" is what makes each launch start clean.
+    for name in ("rexgen.viewer", "rexgen.live_imu"):
+        lg = logging.getLogger(name)
+        for old in list(lg.handlers):
+            lg.removeHandler(old)
+            # Do not close here: older runs may have shared one FileHandler.
+        lg.setLevel(logging.DEBUG)
+        lg.propagate = True
     handler = logging.FileHandler(LOG_PATH, mode="w", encoding="utf-8")
     handler.setFormatter(logging.Formatter(
         "%(asctime)s.%(msecs)03d  %(levelname)-7s %(message)s",
         datefmt="%H:%M:%S"))
-    log.addHandler(handler)
-    log.propagate = False
+    parent.addHandler(handler)
+    parent.propagate = False
 
     log.info("=== ReXgen Orientation Viewer ===")
     log.info("python      : %s (%d-bit)", sys.version.split()[0],
@@ -233,6 +265,58 @@ def gravity_angles(ax: float, ay: float, az: float) -> tuple[float, float]:
 def _norm180(degrees: float) -> float:
     """Wrap to (-180, 180]."""
     return (degrees + 180.0) % 360.0 - 180.0
+
+
+def euler_matrix(degrees: tuple) -> tuple | None:
+    """XYZ-Euler rotation as a mesh3d Mat3, or None when there is nothing to do.
+
+    Same convention as gl_render._rotation_matrix, so the mesh baked on the GPU
+    and any host-side vector rotation agree.
+    """
+    rx, ry, rz = degrees
+    if all(abs(a) < 1e-9 for a in (rx, ry, rz)):
+        return None
+    return mesh3d.mat_mul(
+        mesh3d.rot_z(rz), mesh3d.mat_mul(mesh3d.rot_y(ry), mesh3d.rot_x(rx)))
+
+
+def accel_stream_to_case(accel: tuple, device_mapping: ImuMapping | None,
+                         chip_mount: tuple = (0.0, 0.0, 0.0)) -> tuple:
+    """Live USB accel -> enclosure/case frame, undoing what the logger applied.
+
+    THE STREAM IS NOT RAW. The logger applies IMUXPlusFace/IMUZPlusFace to the
+    accelerometer channels, not just to the Orient channels. Measured on
+    REX03_A1_B014_SN0004248 (fw 3.89.10 RC) lying flat with BACK/RIGHT/FLU on
+    the device: Accel = (-0.009, -1.015, -0.022), i.e. 1 g on -Y, which a
+    board-mounted chip cannot produce while the board is horizontal. Undoing
+    the remap gives (0.009, 0.022, 1.015) -- flat, up face TOP.
+
+    An earlier bench check concluded the opposite ("changing Z Plus Face left
+    Accel Z at +1 g"). It changed Z Plus Face only, leaving X Plus Face at
+    DEFAULT -- and either face DEFAULT disables the remap outright
+    (orientation_basis), so the firmware was not remapping anything and the
+    stream could not have moved.
+
+    TWO CASES, because the logger is not symmetric about this:
+
+    * remap configured -> the stream came out of the face pipeline, which has
+      already accounted for how the chip sits in the box. Undoing the mapping
+      lands directly in the enclosure frame.
+    * DEFAULT (or one face DEFAULT) -> the pipeline is skipped and the raw chip
+      axes are streamed, mount and all, so CHIP_MOUNT has to be applied here.
+
+    Same device, flat, proves it: BACK/RIGHT streams 1 g on -Y, DEFAULT streams
+    1 g on +Z. Miss the second case and the model tilts 90 deg out on a
+    default-configured AIR (lift the connector, the LEFT face rises).
+
+    Pass the mapping the LOGGER currently holds, not the edited UI one.
+    """
+    if device_mapping is not None and remap_active(device_mapping):
+        return remapped_accel_to_case(device_mapping, accel)
+    mount = euler_matrix(chip_mount)
+    if mount is None:
+        return accel
+    return transform_vec(mount, accel)
 
 
 def unwrap_pitch_roll(pitch: float, roll: float,
@@ -317,6 +401,11 @@ def _ema_scalar(prev: float, new: float, alpha: float) -> float:
 class Poller(threading.Thread):
     """Polls the live stream on a worker thread and queues decoded samples."""
 
+    # How long stop() waits for the USB worker to leave DPUSB* calls.
+    # Racing IdentReader / ConfigIO while this thread is still inside the
+    # DLL wedges the handle (rc=6, permanent no-frames).
+    JOIN_TIMEOUT = 5.0
+
     def __init__(self, dll, out: queue.Queue, *, aggressive_clean: bool = False):
         super().__init__(daemon=True)
         self.dll = dll
@@ -339,6 +428,13 @@ class Poller(threading.Thread):
                 while not self._stop.is_set():
                     samples = session.poll()
                     if samples:
+                        # Occasional density breadcrumb for high-rate configs.
+                        if (session.last_drain_reads > 1
+                                or session.last_byte_count >= 400):
+                            log.debug(
+                                "live drain reads=%d byte_count=%d samples=%d",
+                                session.last_drain_reads,
+                                session.last_byte_count, len(samples))
                         self.out.put(("data", samples))
                     else:
                         # Yield briefly; polling flat-out starves the UI thread.
@@ -349,21 +445,37 @@ class Poller(threading.Thread):
             self.error = f"{type(exc).__name__}: {exc}"
             self.out.put(("error", self.error))
 
-    def stop(self, join_timeout: float = 2.0) -> None:
+    def _alive(self) -> bool | None:
+        """is_alive() that survives a dead OS thread handle.
+
+        Python 3.14 raises RuntimeError from the thread handle once the OS
+        thread is gone. None means "cannot tell" -- treat as stopped.
+        """
+        try:
+            return self.is_alive()
+        except RuntimeError:
+            return None
+
+    def stop(self, join_timeout: float | None = None) -> None:
         """Signal the worker to exit and wait until the live session is gone.
 
         Joining matters: starting a new LiveSession (or IdentReader) while the
         old thread is still inside DPUSBStopLiveData races the USB handle and
         reproduces the 'rc=0 but no frames' failure mode.
+
+        NOTHING here may raise. Send calls this to free the handle, so an
+        escaping RuntimeError aborts the send before the push is scheduled and
+        leaves the panel disabled with the stream already stopped -- the app
+        looks frozen and the USB dead, with only a console traceback to say
+        why.
         """
+        if join_timeout is None:
+            join_timeout = self.JOIN_TIMEOUT
         self._stop.set()
         if threading.current_thread() is self:
             return
-        try:
-            alive = self.is_alive()
-        except RuntimeError:
-            # Python 3.14 can raise "Failed joining thread" once the OS thread
-            # handle is already gone; treat as stopped.
+        alive = self._alive()
+        if alive is None:
             log.warning("poller is_alive() failed; treating as stopped")
             return
         if not alive:
@@ -371,7 +483,14 @@ class Poller(threading.Thread):
         try:
             self.join(timeout=join_timeout)
         except RuntimeError:
-            log.warning("poller join failed; continuing")
+            # Dead handle again ("Failed joining thread"). The stop flag is
+            # set and the worker closes its session on the way out, so the
+            # handle still gets released.
+            log.warning("poller join failed; treating as stopped")
+            return
+        if self._alive():
+            log.error("poller still alive after %.1fs join - USB handle busy",
+                      join_timeout)
 
 
 # ---- viewport-header widgets ------------------------------------------
@@ -634,9 +753,12 @@ class ViewerApp:
         self.sample_count = 0
 
         # Active RXC + IMU remapping (pulled from the logger; only this block
-        # is patched on Send). None until a successful pull finds block 44.
+        # is patched on Send). None until a successful pull; missing block 44
+        # is injected locally so remapping can still be sent.
         self._pulled_rxc: bytes | None = None
         self._imu_mapping: ImuMapping | None = None
+        # True when we appended an IMU_CONFIGURATION that is not yet on device.
+        self._imu_block_injected = False
         # Mapping currently loaded on the logger (drives live-accel→mesh).
         # Edited dropdowns may differ until Send succeeds.
         self._device_imu_mapping: ImuMapping | None = None
@@ -687,7 +809,7 @@ class ViewerApp:
             log.info("geometry    : %d triangles, %d materials",
                      self.gl_mesh.triangle_count, len(self.gl_mesh.materials))
 
-        root.title(f"ReXgen Orientation Viewer [UI v13] - {ident.model.name}")
+        root.title(f"ReXgen Orientation Viewer [UI v14] - {ident.model.name}")
         root.configure(bg=BG)
         root.geometry("1000x620")
         root.minsize(860, 560)
@@ -775,7 +897,7 @@ class ViewerApp:
         self._apply_wordmark(model)
         self.accent_stripe.configure(bg=self.accent)
         self.root.title(
-            f"ReXgen Orientation Viewer [UI v13] - {model.name}")
+            f"ReXgen Orientation Viewer [UI v14] - {model.name}")
         # The ublox overlay is AIR-only; drop it when moving to a ReXgen 2.
         if not model.has_modem:
             self.show_ublox_axes = False
@@ -1401,13 +1523,19 @@ class ViewerApp:
             self.imu_gx_var.set(f"{mapping.gyro_x_bias:.3f}")
             self.imu_gy_var.set(f"{mapping.gyro_y_bias:.3f}")
             self.imu_gz_var.set(f"{mapping.gyro_z_bias:.3f}")
-            self._imu_dirty = False
-            self.imu_dirty_lbl.configure(text="")
-            self._set_imu_dirty_style(False)
+            self._imu_dirty = bool(getattr(self, "_imu_block_injected", False))
+            self.imu_dirty_lbl.configure(
+                text="unsaved" if self._imu_dirty else "")
+            self._set_imu_dirty_style(self._imu_dirty)
             self._update_y_face_label(mapping)
-            note = self._default_mapping_note(mapping)
-            self.imu_status_lbl.configure(
-                text=note or "", fg=WARN if note else MUTED)
+            if getattr(self, "_imu_block_injected", False):
+                self.imu_status_lbl.configure(
+                    text="IMU mapping added — send to apply on device",
+                    fg=WARN)
+            else:
+                note = self._default_mapping_note(mapping)
+                self.imu_status_lbl.configure(
+                    text=note or "", fg=WARN if note else MUTED)
             self._set_imu_controls_enabled(True)
         finally:
             self._imu_suppress = False
@@ -1515,8 +1643,24 @@ class ViewerApp:
         self._set_imu_dirty_style(dirty)
         self._redraw_static()
 
-    def _pull_imu_mapping(self) -> None:
+    def _usb_busy_reason(self) -> str | None:
+        """Block pull/send while another op owns the USB handle.
+
+        Racing ConfigIO against a live Poller wedges RGUSBdrv (rc=6, no
+        RXC written). Re-identify also owns the handle. Post-config stream
+        grace is intentionally NOT blocked here — Send right after Pull is
+        normal; settle delays + poller join cover that case.
+        """
         if self._imu_busy:
+            return "USB busy - wait for the current pull/send to finish"
+        if self._reidentifying:
+            return "USB busy - device re-identify in progress"
+        return None
+
+    def _pull_imu_mapping(self) -> None:
+        blocked = self._usb_busy_reason()
+        if blocked is not None:
+            self.imu_status_lbl.configure(text=blocked, fg=WARN)
             return
         if not self.device_ready:
             self.imu_status_lbl.configure(text="no device", fg=WARN)
@@ -1531,15 +1675,30 @@ class ViewerApp:
         was_streaming = self._poller_alive()
         if was_streaming:
             self.poller.stop()
-        self.root.after(300, lambda: self._finish_pull_imu(was_streaming, 0))
+        # Longer settle than before: software-renderer PCs (no OpenGL) are
+        # slower to drain USB worker teardown, which otherwise surfaces as
+        # DPConfigFileData rc=6 / no RXC written.
+        self.root.after(600, lambda: self._finish_pull_imu(was_streaming, 0))
 
     def _finish_pull_imu(self, restart_stream: bool, tries: int = 0) -> None:
         if self._poller_alive():
-            if tries < 20:
+            # stop() already waited JOIN_TIMEOUT; give the UI loop more time
+            # before giving up. Never pull while the worker still owns USB.
+            if tries < 50:
                 self.root.after(
                     100, lambda: self._finish_pull_imu(restart_stream, tries + 1))
                 return
-            log.warning("poller still alive after stop - pulling anyway")
+            log.error("poller still alive after stop - refusing pull "
+                      "(USB race)")
+            self.imu_status_lbl.configure(
+                text="USB busy - close ReXdesk / retry pull", fg=BAD)
+            self._imu_busy = False
+            self.imu_pull_btn.configure(state="normal")
+            if self._imu_mapping is not None:
+                self.imu_send_btn.configure(state="normal")
+                if self.device_ready:
+                    self.imu_auto_btn.configure(state="normal")
+            return
         try:
             io = ConfigIO(dll_path=self.dll_path)
             path = io.pull()
@@ -1551,17 +1710,20 @@ class ViewerApp:
                     path.unlink()
                 except OSError:
                     pass
+            data, mapping, injected = ensure_imu_mapping_block(data)
             self._pulled_rxc = data
-            mapping = decode_imu_mapping(data)
             self._imu_mapping = mapping
-            self._device_imu_mapping = mapping
+            self._imu_block_injected = injected
+            # Until a verified send, the logger only has the mapping if it
+            # was already present in the pulled RXC.
+            self._device_imu_mapping = None if injected else mapping
             channels = decode_imu_channels(data)
             self._apply_rxc_channels(channels)
             self._prev_mesh_attitude = None
             self._apply_mapping_to_ui(mapping)
-            if mapping is None:
-                log.warning("pulled RXC has no IMU_CONFIGURATION block "
-                            "(%d bytes)", len(data))
+            if injected:
+                log.info("pulled RXC had no IMU_CONFIGURATION — injected "
+                         "default uid=%s (%d bytes)", mapping.uid, len(data))
             else:
                 log.info("pulled IMU mapping: %s/%s/%s uid=%s (%d bytes)",
                          mapping.x_plus_face, mapping.z_plus_face,
@@ -1578,7 +1740,7 @@ class ViewerApp:
                 # disable face controls or look like a failed USB pull.
                 log.exception("preview redraw after IMU pull failed")
             else:
-                if mapping is not None:
+                if not injected:
                     # Keep the DEFAULT "mapping not applied" note from
                     # _apply_mapping_to_ui; only replace status when remapping
                     # is actually active.
@@ -1586,7 +1748,7 @@ class ViewerApp:
                     if note is None:
                         self.imu_status_lbl.configure(
                             text=f"pulled  {mapping.summary()}", fg=GOOD)
-                    self._set_imu_controls_enabled(True)
+                self._set_imu_controls_enabled(True)
         except Exception as exc:                      # noqa: BLE001
             log.exception("IMU config pull failed")
             self.imu_status_lbl.configure(text=str(exc), fg=BAD)
@@ -1595,19 +1757,26 @@ class ViewerApp:
                 self._set_imu_controls_enabled(False)
             else:
                 self._set_imu_controls_enabled(True)
+            # rc=6 / no RXC written means the USB handle is wedged. Starting
+            # live data on top of that often locks it until a replug — skip
+            # the automatic stream restart so the next pull can retry clean.
+            err = str(exc).lower()
+            if "rc=6" in err or "no rxc written" in err:
+                restart_stream = False
+                self.status.configure(
+                    text="USB wedged after config pull — close ReXdesk, "
+                         "replug logger, then Pull again",
+                    fg=BAD)
         finally:
-            self._imu_busy = False
-            self.imu_pull_btn.configure(state="normal")
-            if self._imu_mapping is not None:
-                self.imu_send_btn.configure(state="normal")
-                if self.device_ready:
-                    self.imu_auto_btn.configure(state="normal")
+            self._release_imu_controls()
             if restart_stream and self.device_ready:
                 self._stream_grace_until = time.monotonic() + 20.0
                 self.root.after(800, self._restart_live_after_config)
 
     def _send_imu_mapping(self) -> None:
-        if self._imu_busy:
+        blocked = self._usb_busy_reason()
+        if blocked is not None:
+            self.imu_status_lbl.configure(text=blocked, fg=WARN)
             return
         if self._pulled_rxc is None or self._imu_mapping is None:
             self.imu_status_lbl.configure(
@@ -1631,11 +1800,33 @@ class ViewerApp:
 
         # Stop live stream so the USB handle is free for DPReconfigureFile.
         was_streaming = self._poller_alive()
-        if was_streaming:
-            self.poller.stop()
+        try:
+            if was_streaming:
+                self.poller.stop()
+        except Exception:                             # noqa: BLE001
+            # The panel is already disabled and _imu_busy is set, so anything
+            # thrown between here and the scheduled push locks the IMU panel
+            # for the rest of the session. Hand the buttons back and bring the
+            # stream up rather than dying into the console.
+            log.exception("stopping live poller before send failed")
+            self.imu_status_lbl.configure(
+                text="could not free the USB handle - retry send", fg=BAD)
+            self._release_imu_controls()
+            if was_streaming and self.device_ready:
+                self.root.after(800, self._restart_live_after_config)
+            return
         # Longer settle than pull — push is pickier about a quiet USB handle.
         self.root.after(
-            700, lambda: self._finish_send_imu(edited, was_streaming, 0))
+            900, lambda: self._finish_send_imu(edited, was_streaming, 0))
+
+    def _release_imu_controls(self) -> None:
+        """Clear the busy flag and re-enable whatever the state allows."""
+        self._imu_busy = False
+        self.imu_pull_btn.configure(state="normal")
+        if self._imu_mapping is not None:
+            self.imu_send_btn.configure(state="normal")
+            if self.device_ready:
+                self.imu_auto_btn.configure(state="normal")
 
     def _poller_alive(self) -> bool:
         try:
@@ -1646,11 +1837,16 @@ class ViewerApp:
     def _finish_send_imu(self, edited: ImuMapping, restart_stream: bool,
                          tries: int = 0) -> None:
         if self._poller_alive():
-            if tries < 20:
-                self.root.after(150, lambda: self._finish_send_imu(
+            if tries < 50:
+                self.root.after(100, lambda: self._finish_send_imu(
                     edited, restart_stream, tries + 1))
                 return
-            log.warning("poller still alive after stop - sending anyway")
+            log.error("poller still alive after stop - refusing send "
+                      "(USB race)")
+            self.imu_status_lbl.configure(
+                text="USB busy - close ReXdesk / retry send", fg=BAD)
+            self._release_imu_controls()
+            return
 
         push_path = os.path.join(
             os.path.dirname(os.path.abspath(__file__)), "_push_mapping.rxc")
@@ -1704,8 +1900,14 @@ class ViewerApp:
                     detail = "; ".join(mismatches) if mismatches else "unknown"
                     # Push already landed on the logger. Keep the re-pull bytes
                     # so the UI can sync to what the device actually has.
-                    result["error"] = (
-                        f"pushed OK but device verify failed ({detail})")
+                    if decoded is None:
+                        # Device accepted something but dropped the IMU block
+                        # — treat as unsupported remapping.
+                        result["error"] = "IMU not supported"
+                        result["imu_unsupported"] = True
+                    else:
+                        result["error"] = (
+                            f"pushed OK but device verify failed ({detail})")
                     log.error("%s", result["error"])
                 else:
                     result["ok"] = True
@@ -1713,7 +1915,16 @@ class ViewerApp:
                              decoded.summary())
             except Exception as exc:                  # noqa: BLE001
                 log.exception("IMU config push failed")
-                result["error"] = str(exc)
+                err = str(exc)
+                # DPReconfigureFile "Bad Config" / reject after injecting an
+                # IMU_CONFIGURATION block → device does not accept remapping.
+                low = err.lower()
+                if ("bad config" in low or "rejected" in low
+                        or "dpreconfigurefile" in low):
+                    result["error"] = "IMU not supported"
+                    result["imu_unsupported"] = True
+                else:
+                    result["error"] = err
             finally:
                 try:
                     if os.path.isfile(push_path):
@@ -1753,6 +1964,7 @@ class ViewerApp:
                 self._pulled_rxc = result["verify"]
                 self._imu_mapping = result["decoded"]
                 self._device_imu_mapping = result["decoded"]
+                self._imu_block_injected = False
                 if result.get("verify"):
                     self._apply_rxc_channels(
                         decode_imu_channels(result["verify"]))
@@ -1768,6 +1980,11 @@ class ViewerApp:
                           f"({decoded.summary()})"),
                     fg=GOOD)
                 self.imu_dirty_lbl.configure(text="")
+            elif result.get("imu_unsupported"):
+                self.imu_status_lbl.configure(
+                    text="IMU not supported", fg=BAD)
+                self.imu_dirty_lbl.configure(text="")
+                log.warning("device rejected IMU mapping push")
             elif result.get("pushed") and result.get("verify"):
                 # Logger accepted the push; verify disagreed or was stale.
                 # Sync UI to the re-pull so we do not keep editing against a
@@ -1777,6 +1994,7 @@ class ViewerApp:
                 if decoded is not None:
                     self._imu_mapping = decoded
                     self._device_imu_mapping = decoded
+                    self._imu_block_injected = False
                     self._apply_rxc_channels(
                         decode_imu_channels(result["verify"]))
                     self._prev_mesh_attitude = None
@@ -1788,13 +2006,16 @@ class ViewerApp:
             else:
                 self.imu_status_lbl.configure(
                     text=result.get("error") or "send failed", fg=BAD)
+                err = (result.get("error") or "").lower()
+                if "rc=6" in err or "no rxc written" in err:
+                    # Same wedge as pull: do not restart live on a dead handle.
+                    restart_stream = False
+                    self.status.configure(
+                        text="USB wedged after config send — close ReXdesk, "
+                             "replug logger, then retry",
+                        fg=BAD)
         finally:
-            self._imu_busy = False
-            self.imu_pull_btn.configure(state="normal")
-            if self._imu_mapping is not None:
-                self.imu_send_btn.configure(state="normal")
-                if self.device_ready:
-                    self.imu_auto_btn.configure(state="normal")
+            self._release_imu_controls()
             if restart_stream and self.device_ready:
                 # Delay restart so DPReconfigureFile can fully settle.
                 self._stream_grace_until = time.monotonic() + 20.0
@@ -1803,10 +2024,12 @@ class ViewerApp:
     # --------------------------------------------------- auto-detect mounting
 
     def _current_raw_accel_means(self) -> tuple[float, float, float] | None:
-        """Mean accel per axis (g) in the RAW sensor/body frame (USB stream).
+        """Mean accel per axis (g) exactly as the USB stream carries it.
 
-        Face remap does not alter this stream (bench-verified). Firmware Manual
-        Offset / Orient math use this frame -- not the host mesh/case frame.
+        This is the logger's OUTPUT frame, not the raw chip frame: the device
+        applies its face remap here too (see accel_stream_to_case). It is the
+        frame the firmware applies Manual Offset / Orient in, which is why the
+        level-offset path wants this vector rather than the mesh/case one.
         """
         if not self.axes:
             return None
@@ -1818,9 +2041,11 @@ class ViewerApp:
     def _current_accel_means(self) -> tuple[float, float, float] | None:
         """Mean accel per axis (g) in the enclosure/case (mesh) frame.
 
-        Raw USB samples plus the per-model chip-mounting rotation
-        (_accel_for_mesh: identity on ReXgen 2, Rz(-90°) on AIR). Used for
-        detect_mount_up / face names / the nav cube -- NOT for level_offset.
+        USB samples with the device's face remap undone and the per-model
+        chip-mounting rotation applied (_accel_for_mesh). This is the physical
+        "which way is the box lying" vector, so it is what detect_mount_up /
+        face names / the nav cube need -- NOT level_offset, which works in the
+        firmware's output frame.
         """
         stream = self._current_raw_accel_means()
         if stream is None:
@@ -2536,14 +2761,18 @@ class ViewerApp:
     def _report_gl_unavailable(self) -> None:
         from tkinter import messagebox
         lines = [
-            "The GPU renderer needs PyOpenGL, pyopengltk and an FBX model.",
+            "Detailed FBX view needs OpenGL packages in 32-bit Python.",
+            "The app still works with the software renderer; IMU pull/send",
+            "are unaffected — but always install OpenGL via run_viewer.bat",
+            "(or the command below) into py -3-32, never plain 64-bit pip.",
             "",
             f"Reason: {self.gl_error or 'unknown'}",
             "",
             "Install with:",
-            "    py -3-32 -m pip install PyOpenGL pyopengltk Pillow numpy",
+            "    py -3-32 -m pip install -r requirements-gl.txt",
             "",
-            "then place the .fbx next to viewer.py or in Downloads.",
+            "Keep the .fbx files next to viewer.py (or in Downloads).",
+            "Then fully restart the viewer (close this window first).",
         ]
         messagebox.showinfo("OpenGL renderer unavailable", chr(10).join(lines))
 
@@ -2646,25 +2875,40 @@ class ViewerApp:
     def _accel_output_frame(self, accel: tuple) -> tuple:
         """Live accel projected into the edited mapping's OUTPUT frame.
 
-        The logger computes Orient in the remapped output frame from the RAW
-        sensor stream (Manual Offset is applied there). Project with the same
-        preview matrix the XYZ arrows use so the "calc" readout tracks what
-        the device will report after Send -- including the AIR, whose host
-        mesh/case frame is Rz(-90°) from the chip and must NOT be used here.
-        DEFAULT/identity mappings pass the sample through unchanged.
+        Recover the enclosure frame from the stream, then re-apply the EDITED
+        mapping the way the firmware would, so "calc" previews what the device
+        will report after Send. With no pending edit the two cancel and calc
+        tracks FW.
+
+        The inverse of accel_stream_to_case, including its asymmetry: an edited
+        mapping that leaves either face DEFAULT means the logger will stream
+        raw chip axes, so the mount is put back rather than a face remap.
+
+        MODEL_ROTATION must NOT appear here: this is a firmware-frame
+        prediction, not a picture.
         """
+        case = accel_stream_to_case(accel, self._stream_mapping(),
+                                    self._chip_mount())
         mapping = self._imu_mapping
-        if mapping is None:
-            return accel
-        try:
-            m = mapping_preview_matrix(mapping)   # cols = output axes
-        except ValueError:
-            return accel
-        # Output components: M^T @ raw (firmware sensor frame, not mesh/case).
+        if mapping is not None and remap_active(mapping):
+            try:
+                m = mapping_preview_matrix(mapping)   # cols = output axes
+            except ValueError:
+                return case
+            # Output components: M^T @ case.
+            return (
+                m[0][0] * case[0] + m[1][0] * case[1] + m[2][0] * case[2],
+                m[0][1] * case[0] + m[1][1] * case[1] + m[2][1] * case[2],
+                m[0][2] * case[0] + m[1][2] * case[1] + m[2][2] * case[2],
+            )
+        mount = euler_matrix(self._chip_mount())
+        if mount is None:
+            return case
+        # Back to chip axes: the transpose undoes the mount.
         return (
-            m[0][0] * accel[0] + m[1][0] * accel[1] + m[2][0] * accel[2],
-            m[0][1] * accel[0] + m[1][1] * accel[1] + m[2][1] * accel[2],
-            m[0][2] * accel[0] + m[1][2] * accel[1] + m[2][2] * accel[2],
+            mount[0][0] * case[0] + mount[1][0] * case[1] + mount[2][0] * case[2],
+            mount[0][1] * case[0] + mount[1][1] * case[1] + mount[2][1] * case[2],
+            mount[0][2] * case[0] + mount[1][2] * case[1] + mount[2][2] * case[2],
         )
 
     def _host_display_angles(self, accel: tuple) -> tuple[float, float]:
@@ -2895,10 +3139,20 @@ class ViewerApp:
     def _finish_stream_restart(self) -> None:
         if self._poller_alive():
             self._poller_wait_tries += 1
-            if self._poller_wait_tries < 20:
+            if self._poller_wait_tries < 50:
                 self.root.after(100, self._finish_stream_restart)
                 return
-            log.warning("poller still alive after stop - starting anyway")
+            log.error("poller still alive after stop - refusing stream "
+                      "restart (USB race)")
+            self._reidentifying = False
+            self._poller_wait_tries = 0
+            self.status.configure(
+                text="USB busy - waiting before retry...", fg=WARN)
+            # Do not start a second LiveSession on a live handle. Try a full
+            # re-identify later once the worker has had more time to die.
+            self.root.after(2000, lambda: self._restart_stream(
+                "retry after busy poller"))
+            return
         self._reidentifying = False
         self._poller_wait_tries = 0
         # Drop any stale queue messages from the dead session.
@@ -2924,10 +3178,16 @@ class ViewerApp:
     def _finish_reidentify(self) -> None:
         if self._poller_alive():
             self._poller_wait_tries += 1
-            if self._poller_wait_tries < 20:
+            if self._poller_wait_tries < 50:
                 self.root.after(200, self._finish_reidentify)
                 return
-            log.warning("poller still alive after stop - re-identifying anyway")
+            log.error("poller still alive after stop - refusing re-identify "
+                      "(USB race)")
+            self._poller_wait_tries = 0
+            self._reidentifying = False
+            self.status.configure(
+                text="USB busy - will retry when quiet...", fg=WARN)
+            return
         self._poller_wait_tries = 0
         try:
             ident = IdentReader(self.dll_path).read()
@@ -2995,6 +3255,7 @@ class ViewerApp:
         self.smoothed = (0.0, 0.0)
         self._pulled_rxc = None
         self._imu_mapping = None
+        self._imu_block_injected = False
         self._device_imu_mapping = None
         self._rxc_channels = None
         self._imu_dirty = False
@@ -3028,7 +3289,7 @@ class ViewerApp:
             self.model_var.set(ident.model.name)   # keep override dropdown in sync
         self.ident_lbl.configure(
             text=f"   {ident.serial}   fw {ident.firmware}")
-        self.root.title(f"ReXgen Orientation Viewer [UI v13] - {ident.model.name}")
+        self.root.title(f"ReXgen Orientation Viewer [UI v14] - {ident.model.name}")
 
         # Ublox overlay is AIR-only; clear it when swapping to a ReXgen 2.
         if not ident.model.has_modem:
@@ -3254,7 +3515,7 @@ class ViewerApp:
 
     def _on_close(self) -> None:
         try:
-            self.poller.stop(join_timeout=3.0)
+            self.poller.stop()
         except Exception:                             # noqa: BLE001
             pass
         self.root.destroy()
@@ -3482,31 +3743,36 @@ class ViewerApp:
             return 0.0
         return stat.last
 
-    def _model_rotation_matrix(self):
-        """Same XYZ-Euler as gl_render._rotation_matrix, as a mesh3d Mat3."""
-        rx, ry, rz = self.model_rotation
-        if all(abs(a) < 1e-9 for a in (rx, ry, rz)):
-            return None
-        return mesh3d.mat_mul(
-            mesh3d.rot_z(rz),
-            mesh3d.mat_mul(mesh3d.rot_y(ry), mesh3d.rot_x(rx)))
+    def _chip_mount(self) -> tuple:
+        """This model's chip-to-enclosure rotation (see CHIP_MOUNT)."""
+        return CHIP_MOUNT.get(self.ident.model.key, (0.0, 0.0, 0.0))
+
+    def _stream_mapping(self) -> ImuMapping | None:
+        """The mapping the LOGGER is applying to the live stream right now.
+
+        Deliberately not `_imu_mapping`: that follows the UI and changes on
+        every dropdown edit, while the stream only changes after a verified
+        Send. None until a pull confirms what the device holds.
+        """
+        return self._device_imu_mapping
 
     def _accel_for_mesh(self, accel: tuple) -> tuple:
         """Live accel to the mesh body frame (enclosure / chip-aligned).
 
-        The live USB accel stream is the RAW sensor/body frame; the IMU face
-        remap (X/Z Plus Face) does NOT alter it -- verified on-bench (changing
-        Z Plus Face with the unit held still left Accel Z at +1 g). The remap
-        only changes the firmware Orientation channels, not this stream, so it
-        must NOT be un-remapped here. The only correction is the per-model
-        chip-mounting rotation (identity for the ReXgen 2; -90 deg about Z for
-        the AIR, whose ICM sits rotated on the PCB) so the raw gravity vector
-        and the enclosure mesh share one chip-aligned frame.
+        Undo whatever the logger applied (accel_stream_to_case): the face
+        remap when one is configured, otherwise the chip mount. Without this a
+        flat AIR configured BACK/RIGHT streams 1 g on -Y and the mesh is drawn
+        standing on its side.
+
+        MODEL_ROTATION is deliberately NOT applied here. It belongs to the
+        mesh vertices alone (see the note there); rotating gravity by it too
+        cancels it out and hides a misaligned model.
+
+        The mesh must always mirror the physical device. The remap belongs to
+        the XYZ arrows (_axis_basis), which move as the mapping changes.
         """
-        rot = self._model_rotation_matrix()
-        if rot is None:
-            return accel
-        return transform_vec(rot, accel)
+        return accel_stream_to_case(accel, self._stream_mapping(),
+                                    self._chip_mount())
 
     def _mesh_attitude(self, accel: tuple | None):
         """Body->world matrix for posing the mesh.
@@ -3530,23 +3796,21 @@ class ViewerApp:
     def _axis_basis(self):
         """Body-frame basis for the XYZ triad from the edited IMU mapping.
 
-        Face remap plus manual level offset (when enabled), expressed in the
-        mesh/chip-aligned frame. Shared by the body arrows and the corner
-        FWD/LEFT/UP triad so both show the same leveled output axes.
+        Face remap plus manual level offset (when enabled), in the case frame.
+        Shared by the body arrows and the corner FWD/LEFT/UP triad so both
+        show the same leveled output axes.
+
+        No MODEL_ROTATION: the mesh is rotated into this same case frame at
+        load, so the arrows are already in it.
         """
         if self._imu_mapping is None:
             return None
         try:
-            basis = mapping_preview_matrix(self._imu_mapping)
+            return mapping_preview_matrix(self._imu_mapping)
         except ValueError as exc:
             # Never let a bad/odd mapping crash orbit/zoom redraws.
             log.debug("axis preview skipped: %s", exc)
             return None
-        rot = self._model_rotation_matrix()
-        if rot is None:
-            return basis
-        # Express remapped axes (sensor frame) in the chip-aligned mesh frame.
-        return mesh3d.mat_mul(rot, basis)
 
     def _axis_forward_face(self) -> str | None:
         """Enclosure face the current mapping calls forward (+X), for the tag."""

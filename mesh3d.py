@@ -165,11 +165,13 @@ def orientation_from_gravity(accel: Vec3,
 
 
 # Max degrees of yaw correction per frame when settling back to 0 with no
-# magnetometer. A hard snap looked fine on the AIR (its -90 deg Z mount keeps
-# sensor +X mostly horizontal on a typical tip-over, so little yaw accumulates)
-# but the ReXgen 2 drives sensor +X through vertical and can pick up ~180 deg
-# of temporal yaw -- slamming that to 0 in one frame is the "snap back" seen
-# on that unit. Slew instead; live heading still locks hard every frame.
+# magnetometer. A hard snap looked fine on the AIR but the ReXgen 2 drives
+# sensor +X through vertical and can pick up ~180 deg of temporal yaw --
+# slamming that to 0 in one frame is the "snap back" seen on that unit. Slew
+# instead; live heading still locks hard every frame.
+#
+# (The AIR was once thought to differ because of a -90 deg chip mount. It does
+# not: that reading came from a face-remapped accel stream, not the PCB.)
 YAW_SETTLE_DEG = 6.0
 
 
@@ -335,40 +337,40 @@ BUMP = "#1a1b1d"
 
 
 def air_mesh() -> Mesh:
-    """Low-poly ReXgen AIR, proportioned from Air_low.fbx after MODEL_ROTATION.
+    """Low-poly ReXgen AIR in the sensor/case frame, from Air_low.fbx.
 
-    The AIR IMU is mounted -90 deg about Z vs ReXgen 2, and the OpenGL path
-    rotates the FBX to match. After that correction the long axis sits on
-    body +Y (2.6), width on +X (1.54), height 0.71. The FBX has no whip
-    antennas -- the red FAKRA on the -Y end is the GNSS antenna connector
-    (blue FAKRA beside it).
+    Authored to match the GPU path after MODEL_ROTATION["air"] (180 deg about
+    Z), so both renderers agree: long axis on X (2.37), width on Y (1.54),
+    height 0.71, vehicle connector at +X and the FAKRA pair at -X. The FBX has
+    no whip antennas -- the red FAKRA is the GNSS antenna connector, blue
+    beside it. Red sits on -Y, blue on +Y.
     """
     mesh = Mesh()
-    # Main enclosure (FBX Encloser ~1.54 x 2.37 x 0.71 in IMU frame).
-    # Half-extents: X 0.77, Y 1.185 (ends -1.225..+1.145), Z 0.355.
-    mesh.add_box((0.0, -0.04, 0.0), (1.54, 2.37, 0.71), BODY_AIR, BODY_AIR_TOP)
-    # FAKRA pair on the -Y end -- identical housings, blue and red.
+    # Main enclosure (FBX Encloser ~2.37 x 1.54 x 0.71 in the case frame).
+    # Half-extents: X 1.185 (ends -1.145..+1.225), Y 0.77, Z 0.355.
+    mesh.add_box((-0.04, 0.0, 0.0), (2.37, 1.54, 0.71), BODY_AIR, BODY_AIR_TOP)
+    # FAKRA pair on the -X end -- identical housings, blue and red.
     # overlay=True: drawn after the body so the end face cannot bury them
     # (that looked like hollow / back-face-culled cubes). Far-side overlays
     # are still skipped in the renderer so they do not show through.
-    mesh.add_box((-0.36, -1.355, 0.0), (0.22, 0.26, 0.22), FAKRA_BLUE,
+    mesh.add_box((-1.355, 0.36, 0.0), (0.26, 0.22, 0.22), FAKRA_BLUE,
                  overlay=True)
-    mesh.add_box((0.36, -1.355, 0.0), (0.22, 0.26, 0.22), FAKRA_RED,
+    mesh.add_box((-1.355, -0.36, 0.0), (0.26, 0.22, 0.22), FAKRA_RED,
                  overlay=True)
-    # USB / vehicle-connector flush on the +Y face (body ends at y=+1.145).
-    mesh.add_box((0.0, 1.235, -0.08), (0.55, 0.22, 0.28), CONNECTOR)
+    # USB / vehicle-connector flush on the +X face (body ends at x=+1.145).
+    mesh.add_box((1.235, 0.0, -0.08), (0.22, 0.55, 0.28), CONNECTOR)
     # REXGEN Air wordmark on the top face (Tk software renderer only).
-    # Rotated 90 deg vs the image: U runs along body +X, V along +Y.
+    # Reads across the body: U runs along body -Y, V along +X.
     # Corners CCW from +Z for back-face culling.
-    hx, hy, z = 0.55, 0.14, 0.358
+    hx, hy, z = 0.14, 0.55, 0.358
     mesh.decal = {
         "path": os.path.join(os.path.dirname(os.path.abspath(__file__)),
                              "assets", "rexgen_air_top.png"),
         "corners": (
+            (-hx, hy, z),
             (-hx, -hy, z),
             (hx, -hy, z),
             (hx, hy, z),
-            (-hx, hy, z),
         ),
         "uvs": ((0.0, 0.0), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)),
     }
