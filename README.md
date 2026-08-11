@@ -98,6 +98,45 @@ Notes:
 - Y is derived from X and Z; you do not set it directly.
 - Unsaved edits are highlighted until you send.
 
+### Sign convention for Manual Offset and Gyro Bias
+
+**This tool stores what it measured.** Auto-detect writes the mount tilt into
+Roll / Pitch Offset and the stationary gyro mean into the bias fields, as read.
+That is only correct if the device **subtracts** them.
+
+Some firmware builds **add** them instead (seen on `3.89.10`), which doubles the
+error the calibration was meant to remove: a 5.9° mount tilt stored as `+5.929`
+reads about 11.8° parked, and a gyro bias comes back doubled. Which way a build
+behaves is a firmware question, so nothing is negated automatically here.
+
+**Send measures which way your device went.** The parked Orient and gyro
+channels are read before the send and again after, and both conventions are
+scored against what actually changed:
+
+| After Send | Meaning | What to do |
+|---|---|---|
+| `✓ calibration verified on the live channels` | Device subtracted, as stored | Nothing |
+| `⚠ device ADDED the calibration` | This firmware adds | Negate Roll / Pitch Offset and all three biases by hand, send again, confirm the parked reading now sits near zero |
+| nothing shown | Not testable — no Orient/gyro in the stream, offsets too small to tell apart, or the device moved | Re-check parked, offsets only |
+
+The full arithmetic goes to the log either way. The check is advisory: it never
+blocks a send.
+
+Changing faces in the same send moves the baseline too, so the verdict may come
+back inconclusive. To test the sign on its own, send the faces first, then the
+offsets.
+
+### Manual Offset only moves the Orient angles
+
+Measured on firmware `3.89.10 RC`: a 20° pitch offset left the accelerometer
+channels unchanged to within 0.03°. The face remap does reach the accel
+channels; the offsets do not.
+
+So after a calibration the 3D model and **Auto-detect mounting** still follow the
+physical device — only the logged pitch / roll change — and re-running
+auto-detect on a calibrated unit recomputes the same offsets instead of drifting
+toward zero.
+
 ---
 
 ## View controls

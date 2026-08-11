@@ -39,11 +39,14 @@ import mesh3d
 from config_io import ConfigIO, ConfigIOError
 from device_ident import (AIR, REXGEN2, IdentReader, Identity, find_dll,
                           save_model_override)
-from imu_rxc import (DEFAULT_X_FACE, DEFAULT_Y_FACE, DEFAULT_Z_FACE,
+from imu_rxc import (CONVENTION_ADDS, CONVENTION_SUBTRACTS, DEFAULT_X_FACE,
+                     DEFAULT_Y_FACE, DEFAULT_Z_FACE,
                      FACE_CODES, FRAME_CODES, ImuChannels, ImuMapping,
-                     build_auto_mapping, decode_imu_channels,
-                     decode_imu_mapping, detect_mount_up,
-                     ensure_imu_mapping_block, mapping_preview_matrix,
+                     build_auto_mapping, calibration_deltas,
+                     decode_imu_channels, decode_imu_mapping, detect_mount_up,
+                     ensure_imu_mapping_block,
+                     infer_apply_convention, mapping_from_fields,
+                     mapping_preview_matrix, mapping_to_fields,
                      mappings_match, patch_imu_mapping, remap_active,
                      remapped_accel_to_case, resolved_faces, transform_vec,
                      validate_mapping)
@@ -768,6 +771,10 @@ class ViewerApp:
         self._imu_busy = False
         # Live state shared between the auto-detect dialog and its preview.
         self._auto_ctx: dict | None = None
+        # Parked readings taken just before a send, and the pending check that
+        # scores them against the readings after it (see _calibration_baseline).
+        self._imu_calib_check: dict | None = None
+        self._imu_calib_after: str | None = None
 
         # After a config push the logger often needs many seconds before USB
         # live frames return. Suppress quiet-watch re-identify until then.
@@ -1327,6 +1334,17 @@ class ViewerApp:
             spin.bind("<Return>", self._on_imu_ui_changed)
             self._imu_offset_spins.append(spin)
 
+        # The stored number is the tilt/bias as MEASURED, on the convention
+        # that the device subtracts it. Some builds add it instead, doubling
+        # the error, so say so here rather than leaving the sign to be
+        # guessed. Send measures which way this unit went (README).
+        tk.Label(parent,
+                 text=("offsets and biases are stored as measured — the "
+                       "device must subtract them\nSend checks which way this "
+                       "firmware applied them"),
+                 bg=BG, fg=MUTED, font=F_TINY, justify="left").pack(
+                     anchor="w", padx=14, pady=(0, 2))
+
         # Gyro bias
         self.imu_use_bias = tk.BooleanVar(value=False)
         bias_chk = ttk.Checkbutton(
@@ -1448,29 +1466,35 @@ class ViewerApp:
             spin.configure(state=state)
         self._on_imu_ui_changed()
 
-    def _parse_float(self, var: tk.StringVar, default: float = 0.0) -> float:
-        try:
-            return float(var.get().strip())
-        except (TypeError, ValueError):
-            return default
+    def _imu_field_vars(self) -> dict[str, tk.Variable]:
+        """The panel widget behind each mapping field (see imu_rxc fields)."""
+        return {
+            "x_plus_face": self.imu_x_var,
+            "z_plus_face": self.imu_z_var,
+            "frame": self.imu_frame_var,
+            "use_manual_offset": self.imu_use_offset,
+            "roll_offset": self.imu_roll_var,
+            "pitch_offset": self.imu_pitch_var,
+            "yaw_offset": self.imu_yaw_var,
+            "use_manual_gyro_bias": self.imu_use_bias,
+            "gyro_x_bias": self.imu_gx_var,
+            "gyro_y_bias": self.imu_gy_var,
+            "gyro_z_bias": self.imu_gz_var,
+        }
 
     def _mapping_from_ui(self) -> ImuMapping | None:
+        """Panel values as a mapping, via the tested pure field layer.
+
+        `_imu_mapping` goes in as `held` because it is what the boxes were
+        rendered from -- pulled, sent, or just auto-detected. The boxes show 3
+        decimals, so rebuilding from their text alone would round the stored
+        value on every send, whether or not anyone touched it.
+        """
         if self._imu_mapping is None:
             return None
-        return ImuMapping(
-            uid=self._imu_mapping.uid,
-            x_plus_face=self.imu_x_var.get(),
-            z_plus_face=self.imu_z_var.get(),
-            frame=self.imu_frame_var.get(),
-            use_manual_offset=bool(self.imu_use_offset.get()),
-            roll_offset=self._parse_float(self.imu_roll_var),
-            pitch_offset=self._parse_float(self.imu_pitch_var),
-            yaw_offset=self._parse_float(self.imu_yaw_var),
-            use_manual_gyro_bias=bool(self.imu_use_bias.get()),
-            gyro_x_bias=self._parse_float(self.imu_gx_var),
-            gyro_y_bias=self._parse_float(self.imu_gy_var),
-            gyro_z_bias=self._parse_float(self.imu_gz_var),
-        )
+        fields = {key: var.get() for key, var in self._imu_field_vars().items()}
+        return mapping_from_fields(fields, uid=self._imu_mapping.uid,
+                                   held=self._imu_mapping)
 
     def _update_y_face_label(self, mapping: ImuMapping | None = None) -> None:
         """Refresh the read-only Y face: DEFAULT when remap off, else derived."""
@@ -1512,17 +1536,9 @@ class ViewerApp:
             return
         self._imu_suppress = True
         try:
-            self.imu_x_var.set(mapping.x_plus_face)
-            self.imu_z_var.set(mapping.z_plus_face)
-            self.imu_frame_var.set(mapping.frame)
-            self.imu_use_offset.set(mapping.use_manual_offset)
-            self.imu_roll_var.set(f"{mapping.roll_offset:.3f}")
-            self.imu_pitch_var.set(f"{mapping.pitch_offset:.3f}")
-            self.imu_yaw_var.set(f"{mapping.yaw_offset:.3f}")
-            self.imu_use_bias.set(mapping.use_manual_gyro_bias)
-            self.imu_gx_var.set(f"{mapping.gyro_x_bias:.3f}")
-            self.imu_gy_var.set(f"{mapping.gyro_y_bias:.3f}")
-            self.imu_gz_var.set(f"{mapping.gyro_z_bias:.3f}")
+            variables = self._imu_field_vars()
+            for key, value in mapping_to_fields(mapping).items():
+                variables[key].set(value)
             self._imu_dirty = bool(getattr(self, "_imu_block_injected", False))
             self.imu_dirty_lbl.configure(
                 text="unsaved" if self._imu_dirty else "")
@@ -1636,12 +1652,31 @@ class ViewerApp:
             self._update_y_face_label(edited)
             return
         self._imu_mapping = edited
+        self._normalise_imu_fields(edited)
         self._imu_dirty = dirty
         self.imu_dirty_lbl.configure(text="unsaved" if dirty else "")
         if not self._imu_busy:
             self.imu_send_btn.configure(state="normal")
         self._set_imu_dirty_style(dirty)
         self._redraw_static()
+
+    def _normalise_imu_fields(self, mapping: ImuMapping) -> None:
+        """Redraw any box whose text is not the value that will be sent.
+
+        Unparseable or over-precise text keeps the held value (see
+        reconcile_field), so without this an emptied box would quietly still
+        mean 5.929. Safe to call from the change handler: it only fires on
+        commit (Return / focus-out / arrows), never mid-typing.
+        """
+        variables = self._imu_field_vars()
+        self._imu_suppress = True
+        try:
+            for key, value in mapping_to_fields(mapping).items():
+                var = variables[key]
+                if isinstance(value, str) and var.get() != value:
+                    var.set(value)
+        finally:
+            self._imu_suppress = False
 
     def _usb_busy_reason(self) -> str | None:
         """Block pull/send while another op owns the USB handle.
@@ -1791,6 +1826,13 @@ class ViewerApp:
             self.imu_status_lbl.configure(text=str(exc), fg=BAD)
             return
 
+        # Snapshot the parked channels while the stream is still up. Once the
+        # send lands, these are the only way to tell whether the device
+        # subtracted the calibration (what this tool stores) or added it (what
+        # firmware 3.89.10 does) — see imu_rxc.infer_apply_convention.
+        self._cancel_calibration_check()
+        self._imu_calib_check = self._calibration_baseline(edited)
+
         self._imu_busy = True
         self.imu_status_lbl.configure(text="sending mapping...", fg=WARN)
         self.imu_pull_btn.configure(state="disabled")
@@ -1818,6 +1860,170 @@ class ViewerApp:
         # Longer settle than pull — push is pickier about a quiet USB handle.
         self.root.after(
             900, lambda: self._finish_send_imu(edited, was_streaming, 0))
+
+    # ------------------------------------------- calibration sign check
+    #
+    # The send path already re-pulls and compares every field (mappings_match),
+    # which proves the bytes landed. It says nothing about what the device DOES
+    # with them, and that is the open question: this tool stores the tilt and
+    # bias it measured, some firmware adds them instead of subtracting, and
+    # there the calibration doubles the error it was meant to remove. Neither
+    # side of that is guessed here — the parked channels are read before and
+    # after the send and the two conventions are scored.
+    #
+    # Advisory only. It must never block a send or a stream restart: the same
+    # USB handle has to survive DPReconfigureFile, and a diagnostic is not
+    # worth a wedged session.
+
+    def _calibration_baseline(self, edited: ImuMapping) -> dict | None:
+        """Parked readings plus the calibration change about to be written.
+
+        None when there is nothing to check — no calibration change in this
+        send, or no live channel to score it against.
+
+        The deltas are new-minus-current, not the new values: the firmware
+        applies the stored number, so only the change is visible in the
+        readings, and only the change is a valid input to the two models.
+        """
+        on_device = self._device_imu_mapping
+        (d_roll, d_pitch, _d_yaw), d_gyro = calibration_deltas(on_device,
+                                                              edited)
+        if (max(abs(d_roll), abs(d_pitch)) < 0.05
+                and max(abs(v) for v in d_gyro) < 0.005):
+            return None
+        orient = self._current_orient_means()
+        gyro = self._current_gyro_means()
+        if orient is None and gyro is None:
+            log.info("calibration check skipped: no Orient/gyro channels live")
+            return None
+        orient_uids = self._orient_uids() if orient is not None else None
+        gyro_uids = (tuple(self._rxc_channels.gyro)
+                     if gyro is not None and self._rxc_channels is not None
+                     else None)
+        watched = list(orient_uids or ()) + list(gyro_uids or ())
+        return {
+            "orient": orient,
+            "gyro": gyro,
+            # Pinned so the "after" reading cannot come from different channels
+            # than the "before" one: a re-pull or a re-resolve between the two
+            # would otherwise be scored as if the device had moved.
+            "orient_uids": orient_uids,
+            "gyro_uids": gyro_uids,
+            "offset_delta": (d_roll, d_pitch),
+            "gyro_delta": d_gyro,
+            "counts": {u: self.stats[u].count for u in watched
+                       if u in self.stats},
+            "faces_changed": (
+                on_device is None
+                or on_device.x_plus_face != edited.x_plus_face
+                or on_device.z_plus_face != edited.z_plus_face
+                or on_device.frame != edited.frame),
+        }
+
+    def _cancel_calibration_check(self) -> None:
+        if self._imu_calib_after is not None:
+            try:
+                self.root.after_cancel(self._imu_calib_after)
+            except Exception:                         # noqa: BLE001
+                pass
+            self._imu_calib_after = None
+        self._imu_calib_check = None
+
+    def _poll_calibration_check(self, tries: int = 0) -> None:
+        """Wait for the recent window to refill with post-send samples.
+
+        ChannelStats.mean is a 200-sample rolling window, so reading it too
+        early averages the calibration in with the readings from before it.
+        """
+        self._imu_calib_after = None
+        check = self._imu_calib_check
+        if check is None:
+            return
+        if not self.device_ready:
+            log.info("calibration check dropped: device went away")
+            self._imu_calib_check = None
+            return
+        fresh = [self.stats[u].count - c for u, c in check["counts"].items()
+                 if u in self.stats]
+        if fresh and min(fresh) >= 150:
+            self._evaluate_calibration_check()
+            return
+        if tries < 60:                                # ~1 min of 1 s polls
+            self._imu_calib_after = self.root.after(
+                1000, lambda: self._poll_calibration_check(tries + 1))
+            return
+        if fresh and min(fresh) >= 40:
+            self._evaluate_calibration_check()
+            return
+        log.info("calibration check gave up: only %s new samples after the "
+                 "send", min(fresh) if fresh else 0)
+        self._imu_calib_check = None
+
+    def _evaluate_calibration_check(self) -> None:
+        check = self._imu_calib_check
+        self._imu_calib_check = None
+        if check is None:
+            return
+        if self._orient_uids() != check["orient_uids"]:
+            log.info("calibration check: Orient channels changed since the "
+                     "baseline (%s -> %s) — not comparable",
+                     check["orient_uids"], self._orient_uids())
+            check = {**check, "orient": None}
+        d_roll, d_pitch = check["offset_delta"]
+        samples = []
+        orient_after = (self._channel_means(check["orient_uids"])
+                        if check["orient_uids"] else None)
+        if check["orient"] is not None and orient_after is not None:
+            samples.append(("Orient PITCH", check["orient"][0],
+                            orient_after[0], d_pitch))
+            samples.append(("Orient ROLL", check["orient"][1],
+                            orient_after[1], d_roll))
+        angles = infer_apply_convention(samples, noise=1.0)
+
+        gyro_uids = check["gyro_uids"]
+        gyro_after = (self._channel_means(gyro_uids, minimum=1)
+                      if gyro_uids else None)
+        if gyro_uids and self._rxc_channels is not None and tuple(
+                self._rxc_channels.gyro or ()) != tuple(gyro_uids):
+            log.info("calibration check: gyro channels changed since the "
+                     "baseline — not comparable")
+            gyro_after = None
+        if check["gyro"] is not None and gyro_after is not None:
+            # Rates, not angles: no ±180 folding, and a tighter noise floor.
+            bias = infer_apply_convention(
+                [(f"Gyro {axis}", before, after, delta)
+                 for axis, before, after, delta in zip(
+                     "XYZ", check["gyro"], gyro_after, check["gyro_delta"])],
+                wrap=False, noise=0.15)
+
+        for label, result in (("offsets", angles), ("gyro bias", bias)):
+            if result is None:
+                continue
+            log.info("calibration check (%s): %s [%s]", label,
+                     result.summary, result.convention)
+            for line in result.lines:
+                log.info("  %s", line)
+        if check["faces_changed"]:
+            log.info("  note: faces/frame changed in the same send, so the "
+                     "baseline moved too — send offsets alone to be sure")
+
+        verdicts = [r for r in (angles, bias) if r is not None]
+        if self._imu_busy:
+            # A pull/send started while this was settling — the log has the
+            # arithmetic; do not fight the status line for it.
+            return
+        if any(r.convention == CONVENTION_ADDS for r in verdicts):
+            self.imu_status_lbl.configure(
+                text=("⚠ device ADDED the calibration — negate the values "
+                      "(README: sign convention)"),
+                fg=BAD)
+        elif any(r.worse for r in verdicts):
+            self.imu_status_lbl.configure(
+                text="⚠ calibration made the parked reading worse — see log",
+                fg=WARN)
+        elif all(r.convention == CONVENTION_SUBTRACTS for r in verdicts):
+            self.imu_status_lbl.configure(
+                text="✓ calibration verified on the live channels", fg=GOOD)
 
     def _release_imu_controls(self) -> None:
         """Clear the busy flag and re-enable whatever the state allows."""
@@ -2020,6 +2226,15 @@ class ViewerApp:
                 # Delay restart so DPReconfigureFile can fully settle.
                 self._stream_grace_until = time.monotonic() + 20.0
                 self.root.after(1500, self._restart_live_after_config)
+                if result.get("ok") and self._imu_calib_check is not None:
+                    # Only start looking once the restart grace has passed.
+                    self._imu_calib_after = self.root.after(
+                        22000, self._poll_calibration_check)
+                else:
+                    self._cancel_calibration_check()
+            else:
+                # No stream coming back — nothing to measure the sign against.
+                self._cancel_calibration_check()
 
     # --------------------------------------------------- auto-detect mounting
 
@@ -2059,6 +2274,38 @@ class ViewerApp:
         if not gyro or not all(u in self.stats for u in gyro):
             return None
         return tuple(self.stats[u].mean for u in gyro)
+
+    def _orient_uids(self) -> tuple[int, int] | None:
+        """(pitch, roll) Orient UIDs named by the pulled config, or None.
+
+        Deliberately the config's ORIENTATION producers and not
+        `attitude_channels`: that can fall back to picking a pair whose VALUES
+        currently match host-computed gravity (see live_imu.resolve_attitude),
+        and a calibration moves exactly the values it matched on. The sign
+        check scores channels the config named, or it scores nothing.
+        """
+        channels = self._rxc_channels
+        if channels is None or not channels.has_attitude:
+            return None
+        if channels.pitch is None or channels.roll is None:
+            return None
+        return (channels.pitch, channels.roll)
+
+    def _channel_means(self, uids, minimum: int = 10
+                       ) -> tuple[float, ...] | None:
+        """Recent-window means for `uids`, or None until all have data."""
+        stats = [self.stats.get(u) for u in uids]
+        if any(s is None or len(s.recent) < minimum for s in stats):
+            return None
+        return tuple(s.mean for s in stats)
+
+    def _current_orient_means(self) -> tuple[float, float] | None:
+        """Mean Orient (pitch, roll) in degrees over the recent window."""
+        uids = self._orient_uids()
+        if uids is None:
+            return None
+        means = self._channel_means(uids)
+        return None if means is None else (means[0], means[1])
 
     def _auto_detect_mounting(self) -> None:
         """Read the parked device's gravity and open the confirm dialog.
@@ -2250,6 +2497,12 @@ class ViewerApp:
         ).pack(anchor="w", padx=pad, pady=(8, 0))
         tk.Label(win, text="write the stationary gyro mean as bias (zero drift)",
                  bg=BG, fg=MUTED, font=F_TINY).pack(anchor="w", padx=pad + 20)
+        tk.Label(win,
+                 text=("both are captured as measured, for a device that "
+                       "SUBTRACTS them.\nafter Apply the parked channels are "
+                       "re-read to confirm it did."),
+                 bg=BG, fg=MUTED, font=F_TINY, justify="left").pack(
+                     anchor="w", padx=pad + 20, pady=(6, 0))
 
         tk.Label(win, text="RESULT", bg=BG, fg=MUTED,
                  font=F_TINY_B).pack(anchor="w", padx=pad, pady=(14, 2))
@@ -3231,6 +3484,8 @@ class ViewerApp:
     def _switch_device(self, ident: Identity) -> None:
         """Adopt a different attached unit: new model, clean channel state."""
         self._dismiss_auto_detect("device changed — auto-detect cancelled")
+        # A pending sign check belongs to the unit that has just gone.
+        self._cancel_calibration_check()
         self.device_ready = True
         log.info("device attached: %s -> %s (%s)", self.ident.serial or "none",
                  ident.serial, ident.model.name)
@@ -3514,6 +3769,7 @@ class ViewerApp:
         self.channel_names = {}
 
     def _on_close(self) -> None:
+        self._cancel_calibration_check()
         try:
             self.poller.stop()
         except Exception:                             # noqa: BLE001

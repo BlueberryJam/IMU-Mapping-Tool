@@ -5,8 +5,13 @@ from __future__ import annotations
 import unittest
 
 import math
+from dataclasses import replace
 
 from imu_rxc import (
+    BLOCK_IMU,
+    CONVENTION_ADDS,
+    CONVENTION_SUBTRACTS,
+    CONVENTION_UNKNOWN,
     DEFAULT_X_FACE,
     DEFAULT_Y_FACE,
     DEFAULT_Z_FACE,
@@ -14,23 +19,29 @@ from imu_rxc import (
     ImuMapping,
     build_auto_mapping,
     build_minimal_rxc,
+    calibration_deltas,
     checksum_ok,
     cross,
     decode_imu_channels,
     decode_imu_mapping,
     detect_mount_up,
+    effective_gyro_bias,
+    effective_offsets,
     ensure_imu_mapping_block,
+    infer_apply_convention,
     inspect_rxc,
     level_offset,
+    mapping_from_fields,
     mapping_preview_matrix,
+    mapping_to_fields,
     mappings_match,
+    reconcile_field,
     nearest_face,
     orientation_basis,
     patch_imu_mapping,
     perpendicular_faces,
     remapped_accel_to_case,
     resolved_faces,
-    transform_vec,
     validate_orientation,
     walk_rxc,
 )
@@ -409,27 +420,51 @@ class AutoMountTests(unittest.TestCase):
         self.assertAlmostEqual(gy, 0.0, places=4)
         self.assertAlmostEqual(gz, 1.0, places=4)
 
-    def test_remapped_accel_to_case_undoes_manual_offsets(self):
-        """Live stream is offset-corrected; undo must recover case gravity.
+    def test_remapped_accel_to_case_ignores_manual_offsets(self):
+        """The accel stream is NOT offset-corrected, so undoing it must not be.
 
-        Without this, auto-detect sees a flat TOP and pushes near-zero offsets
-        that wipe the real residual from the device.
+        Measured on REX03_A1_B014_SN0004248 (fw 3.89.10 RC), parked on the
+        bench, FRONT/TOP/FLU: with pitch offset +20 the accel channels read
+        (+0.0049,+0.0191,+1.0157), and with offsets off (+0.0044,+0.0192,
+        +1.0159) — the same to 0.03 deg. A 20 deg rotation would have shown
+        ~0.34 g on X. Manual Offset lands on the Orient angles alone.
+
+        The old behaviour re-applied the offsets here, which rotated the mesh
+        and the mount detection by the calibration on any calibrated unit.
         """
-        accel_case = (math.sin(math.radians(5.0)), 0.0,
-                      math.cos(math.radians(5.0)))
+        tilt = math.radians(5.0)
+        stream = (math.sin(tilt), 0.0, math.cos(tilt))
         mapping = build_auto_mapping(
             18, "FRONT", "TOP", "FLU",
-            accel_sensor=accel_case, use_manual_offset=True)
-        # Device output ≈ level after offsets: invert preview to get stream.
-        preview = mapping_preview_matrix(mapping)
-        inv = tuple(tuple(preview[j][i] for j in range(3)) for i in range(3))
-        stream = transform_vec(inv, accel_case)
+            accel_sensor=stream, use_manual_offset=True)
+        self.assertNotAlmostEqual(mapping.pitch_offset, 0.0, places=3)
+
+        # FRONT/TOP/FLU is an identity face remap, so with the offsets rightly
+        # ignored the stream passes through untouched.
         recovered = remapped_accel_to_case(mapping, stream)
-        for got, want in zip(recovered, accel_case):
-            self.assertAlmostEqual(got, want, places=5)
+        for got, want in zip(recovered, stream):
+            self.assertAlmostEqual(got, want, places=6)
+
+        # Auto-detect therefore still sees the real 5 deg residual on a
+        # calibrated unit, and recomputes the same offsets rather than zeroing.
         det = detect_mount_up(recovered)
         self.assertEqual(det.up_face, "TOP")
         self.assertAlmostEqual(det.tilt_deg, 5.0, places=1)
+        again = build_auto_mapping(18, "FRONT", "TOP", "FLU",
+                                   accel_sensor=recovered,
+                                   use_manual_offset=True)
+        self.assertAlmostEqual(again.pitch_offset, mapping.pitch_offset,
+                               places=5)
+
+    def test_remapped_accel_to_case_still_undoes_the_face_remap(self):
+        """Offsets are ignored, the face remap is not — both at once."""
+        flat_stream = (-0.0090, -1.0150, -0.0217)      # BACK/RIGHT, lying flat
+        mapping = ImuMapping(uid=67, x_plus_face="BACK", z_plus_face="RIGHT",
+                             frame="FLU", use_manual_offset=True,
+                             roll_offset=3.0, pitch_offset=-2.0)
+        case = remapped_accel_to_case(mapping, flat_stream)
+        self.assertAlmostEqual(case[2], 1.015, places=3)
+        self.assertEqual(detect_mount_up(case).up_face, "TOP")
 
     def test_level_offset_cancels_tilt_frd(self):
         # FRD: same physical mount, level output gravity is -Z.
@@ -485,6 +520,276 @@ class AutoMountTests(unittest.TestCase):
         self.assertEqual(decoded.x_plus_face, "LEFT")
         self.assertEqual(decoded.z_plus_face, "TOP")
         self.assertTrue(decoded.use_manual_offset)
+
+
+class FieldRoundTripTests(unittest.TestCase):
+    """pull -> panel -> send must not change a value nobody edited.
+
+    This is the path a sign transform would hide in: the send-time verify
+    compares the device against the same rebuilt mapping, so anything applied
+    on the way out is confirmed rather than caught. These tests pin the value
+    that actually reaches the device across repeated cycles, which is the one
+    thing a self-consistent mistake cannot satisfy.
+    """
+
+    # A realistic calibration, plus precision the panel cannot display.
+    CALIBRATED = ImuMapping(
+        uid=1, x_plus_face="FRONT", z_plus_face="TOP", frame="FLU",
+        use_manual_offset=True,
+        roll_offset=0.9223456, pitch_offset=5.9290123, yaw_offset=0.0,
+        use_manual_gyro_bias=True,
+        gyro_x_bias=0.19, gyro_y_bias=0.15, gyro_z_bias=-0.413)
+
+    def _cycle(self, mapping: ImuMapping) -> ImuMapping:
+        """One pull -> panel -> rebuild hop, as the viewer does it."""
+        fields = mapping_to_fields(mapping)
+        return mapping_from_fields(fields, uid=mapping.uid, held=mapping)
+
+    def test_untouched_fields_survive_a_cycle_exactly(self):
+        self.assertEqual(self._cycle(self.CALIBRATED), self.CALIBRATED)
+
+    def test_display_precision_is_not_written_back(self):
+        # Without `held` the panel's 3 decimals are all that is left — which is
+        # why the viewer always passes it.
+        rounded = mapping_from_fields(mapping_to_fields(self.CALIBRATED),
+                                      uid=1)
+        self.assertAlmostEqual(rounded.pitch_offset, 5.929, places=6)
+        self.assertNotAlmostEqual(rounded.pitch_offset, 5.9290123, places=6)
+
+    def test_a_real_edit_still_wins(self):
+        fields = mapping_to_fields(self.CALIBRATED)
+        fields["pitch_offset"] = "-5.929"
+        edited = mapping_from_fields(fields, uid=1, held=self.CALIBRATED)
+        self.assertAlmostEqual(edited.pitch_offset, -5.929, places=6)
+        # Neighbouring fields keep full precision.
+        self.assertEqual(edited.roll_offset, self.CALIBRATED.roll_offset)
+
+    def test_reconcile_field_keeps_held_only_for_its_display_form(self):
+        self.assertEqual(reconcile_field("5.929", 5.9290123), 5.9290123)
+        self.assertEqual(reconcile_field("5.930", 5.9290123), 5.930)
+        self.assertEqual(reconcile_field("  -0.413 ", None), -0.413)
+        self.assertEqual(reconcile_field("junk", 5.9290123), 5.9290123)
+        self.assertEqual(reconcile_field("junk", None), 0.0)
+
+    def test_unparseable_text_keeps_the_held_value(self):
+        fields = mapping_to_fields(self.CALIBRATED)
+        fields["pitch_offset"] = ""
+        kept = mapping_from_fields(fields, uid=1, held=self.CALIBRATED)
+        self.assertEqual(kept.pitch_offset, self.CALIBRATED.pitch_offset)
+
+    def test_flags_and_faces_round_trip(self):
+        off = replace(self.CALIBRATED, use_manual_offset=False,
+                      use_manual_gyro_bias=False, x_plus_face="BACK",
+                      z_plus_face="RIGHT", frame="FRD")
+        self.assertEqual(self._cycle(off), off)
+
+    @staticmethod
+    def _imu_block_bytes(data: bytes) -> bytes:
+        block = next(b for b in walk_rxc(data) if b.block_type == BLOCK_IMU)
+        return bytes(data[block.offset:block.offset + block.length])
+
+    def test_double_send_writes_an_identical_imu_block(self):
+        """Sending the same mapping twice must be a no-op on the IMU block.
+
+        A negation applied in the writer instead of at capture shows up here
+        immediately: the second write would land a different value.
+
+        Only the IMU block is compared. The Configuration GUID deliberately
+        fingerprints the base file it was patched from (patch_imu_mapping), so
+        re-patching an already-patched config always moves it.
+        """
+        base = build_minimal_rxc()
+        first, parsed = patch_imu_mapping(base, self.CALIBRATED)
+        again, _ = patch_imu_mapping(first, self._cycle(parsed["imu"]))
+        self.assertEqual(self._imu_block_bytes(first),
+                         self._imu_block_bytes(again))
+
+    def test_five_cycles_do_not_drift_or_oscillate(self):
+        data = build_minimal_rxc()
+        data, parsed = patch_imu_mapping(data, self.CALIBRATED)
+        mapping = parsed["imu"]
+        seen = []
+        for _ in range(5):
+            data, parsed = patch_imu_mapping(data, self._cycle(mapping))
+            mapping = parsed["imu"]
+            seen.append((mapping.pitch_offset, mapping.gyro_z_bias))
+        self.assertEqual(len(set(seen)), 1, f"value moved across cycles: {seen}")
+        # float32 storage, so compare at single precision, not exactly.
+        self.assertAlmostEqual(mapping.pitch_offset, 5.9290123, places=5)
+        self.assertAlmostEqual(mapping.gyro_z_bias, -0.413, places=6)
+
+    def test_auto_capture_is_quantised_to_what_the_panel_shows(self):
+        """The captured value must BE the displayed value, not round to it.
+
+        Otherwise the device holds 5.929012 while the box reads 5.929, and the
+        two only appear to agree because reconcile_field papers over the gap.
+        Quantising at capture makes the whole loop a no-op with no held value
+        at all, which is a stronger guarantee than the reconcile rule.
+        """
+        tilt = math.radians(5.9290123)
+        raw = (math.sin(tilt), 0.0, math.cos(tilt))
+        mapping = build_auto_mapping(
+            18, "FRONT", "TOP", "FLU", accel_sensor=raw,
+            use_manual_offset=True, use_manual_gyro_bias=True,
+            gyro_bias=(-0.6449321, -0.5132777, 0.2164888))
+        fields = mapping_to_fields(mapping)
+        self.assertEqual(float(fields["pitch_offset"]), mapping.pitch_offset)
+        self.assertEqual(float(fields["gyro_x_bias"]), mapping.gyro_x_bias)
+        self.assertEqual(mapping_from_fields(fields, uid=mapping.uid), mapping)
+
+        # Survives float32 storage: the panel form is unchanged after a write,
+        # so re-sending is a no-op even without held.
+        base = build_minimal_rxc()
+        patched, parsed = patch_imu_mapping(base, mapping)
+        held = parsed["imu"]
+        self.assertEqual(mapping_to_fields(held)["pitch_offset"],
+                         fields["pitch_offset"])
+        blind = mapping_from_fields(mapping_to_fields(held), uid=held.uid)
+        again, _ = patch_imu_mapping(patched, blind)
+        self.assertEqual(self._imu_block_bytes(again),
+                         self._imu_block_bytes(patched))
+
+    def test_the_cycle_test_would_catch_a_writer_side_negation(self):
+        """Proof the two tests above have teeth.
+
+        Standing in for the bug: a writer that negates the offsets. The stored
+        value then flips on every cycle, while mappings_match still passes,
+        because it compares the device against the same negated expectation.
+        """
+        def bad_writer(data: bytes, mapping: ImuMapping):
+            sent = replace(mapping, pitch_offset=-mapping.pitch_offset)
+            return patch_imu_mapping(data, sent)
+
+        data = build_minimal_rxc()
+        mapping = self.CALIBRATED
+        seen = []
+        for _ in range(4):
+            data, parsed = bad_writer(data, self._cycle(mapping))
+            mapping = parsed["imu"]
+            seen.append(round(mapping.pitch_offset, 4))
+        self.assertGreater(len(set(seen)), 1, "sign flip went unnoticed")
+        self.assertEqual(mappings_match(mapping, parsed["imu"]), [])
+
+
+class ApplyConventionTests(unittest.TestCase):
+    """The post-send sign check (imu_rxc.infer_apply_convention).
+
+    The unit tests around level_offset cannot catch a sign convention error:
+    they score level_offset's own output against mapping_preview_matrix, so
+    flipping both still passes. Only a measurement can tell, which is what
+    these cover — the arithmetic that reads it off before/after readings.
+    """
+
+    def test_effective_values_are_zero_when_flags_off(self):
+        mapping = ImuMapping(uid=1, x_plus_face="FRONT", z_plus_face="TOP",
+                             frame="FLU", roll_offset=1.0, pitch_offset=5.9,
+                             gyro_x_bias=0.19)
+        self.assertEqual(effective_offsets(mapping), (0.0, 0.0, 0.0))
+        self.assertEqual(effective_gyro_bias(mapping), (0.0, 0.0, 0.0))
+        self.assertEqual(effective_offsets(None), (0.0, 0.0, 0.0))
+
+    def test_effective_values_follow_the_flags(self):
+        mapping = ImuMapping(uid=1, x_plus_face="FRONT", z_plus_face="TOP",
+                             frame="FLU", use_manual_offset=True,
+                             roll_offset=0.922, pitch_offset=5.929,
+                             use_manual_gyro_bias=True, gyro_x_bias=0.19)
+        self.assertEqual(effective_offsets(mapping), (0.922, 5.929, 0.0))
+        self.assertEqual(effective_gyro_bias(mapping), (0.19, 0.0, 0.0))
+
+    HELD = ImuMapping(uid=1, x_plus_face="FRONT", z_plus_face="TOP",
+                      frame="FLU", use_manual_offset=True,
+                      roll_offset=0.922, pitch_offset=5.929,
+                      use_manual_gyro_bias=True, gyro_x_bias=0.19)
+
+    def test_deltas_are_changes_not_values(self):
+        # Re-calibrating a device that already holds 5.929: only the change is
+        # visible in the readings, so only the change may be scored.
+        new = replace(self.HELD, pitch_offset=8.0, gyro_x_bias=0.25)
+        offsets, bias = calibration_deltas(self.HELD, new)
+        self.assertAlmostEqual(offsets[1], 8.0 - 5.929, places=6)
+        self.assertAlmostEqual(bias[0], 0.06, places=6)
+        self.assertAlmostEqual(offsets[0], 0.0, places=6)
+
+    def test_deltas_from_an_uncalibrated_device_are_the_values(self):
+        offsets, bias = calibration_deltas(None, self.HELD)
+        self.assertAlmostEqual(offsets[1], 5.929, places=6)
+        self.assertAlmostEqual(bias[0], 0.19, places=6)
+
+    def test_turning_a_calibration_off_is_a_negative_delta(self):
+        offsets, bias = calibration_deltas(
+            self.HELD, replace(self.HELD, use_manual_offset=False,
+                               use_manual_gyro_bias=False))
+        self.assertAlmostEqual(offsets[1], -5.929, places=6)
+        self.assertAlmostEqual(bias[0], -0.19, places=6)
+
+    def test_editing_numbers_behind_an_unticked_box_is_no_change(self):
+        parked = replace(self.HELD, use_manual_offset=False,
+                         use_manual_gyro_bias=False)
+        edited = replace(parked, pitch_offset=1.0, gyro_x_bias=9.0)
+        offsets, bias = calibration_deltas(parked, edited)
+        self.assertEqual(offsets, (0.0, 0.0, 0.0))
+        self.assertEqual(bias, (0.0, 0.0, 0.0))
+
+    def test_detects_a_device_that_adds(self):
+        # Field case: 5.9 deg mount tilt, +5.929 written, parked pitch went to
+        # 11.83 instead of ~0 because the build added it.
+        check = infer_apply_convention(
+            [("Orient PITCH", 5.90, 11.83, 5.929),
+             ("Orient ROLL", -0.97, 0.09, 0.922)])
+        self.assertEqual(check.convention, CONVENTION_ADDS)
+        self.assertTrue(check.conclusive)
+        self.assertTrue(check.worse)                  # pitch grew, not shrank
+        self.assertIn("Orient PITCH", check.lines[0])
+
+    def test_detects_a_device_that_subtracts(self):
+        check = infer_apply_convention(
+            [("Orient PITCH", 5.90, -0.03, 5.929),
+             ("Orient ROLL", -0.97, -0.05, -0.922)])
+        self.assertEqual(check.convention, CONVENTION_SUBTRACTS)
+        self.assertFalse(check.worse)
+
+    def test_doubled_gyro_bias_reads_as_additive(self):
+        # Parked biases came back exactly doubled: (0.19, 0.15, -0.413) ->
+        # (0.39, 0.32, -0.82). Rates, so no angle wrapping.
+        check = infer_apply_convention(
+            [("Gyro X", 0.19, 0.39, 0.19),
+             ("Gyro Y", 0.15, 0.32, 0.15),
+             ("Gyro Z", -0.413, -0.82, -0.413)],
+            wrap=False, noise=0.05)
+        self.assertEqual(check.convention, CONVENTION_ADDS)
+
+    def test_small_change_is_inconclusive_not_a_guess(self):
+        # 0.2 deg written cannot separate the conventions at 1 deg of noise.
+        check = infer_apply_convention(
+            [("Orient PITCH", 0.10, 0.30, 0.2)])
+        self.assertEqual(check.convention, CONVENTION_UNKNOWN)
+        self.assertFalse(check.conclusive)
+
+    def test_moved_device_fits_neither_model(self):
+        check = infer_apply_convention(
+            [("Orient PITCH", 5.90, 40.0, 5.929)])
+        self.assertEqual(check.convention, CONVENTION_UNKNOWN)
+        self.assertIn("neither", check.summary)
+
+    def test_delta_not_absolute_value_on_recalibration(self):
+        # Device already held +5.929 and reads level; now +8.0 is written. A
+        # subtracting device moves by the DELTA (-2.071), not by 8.
+        check = infer_apply_convention(
+            [("Orient PITCH", 0.0, -2.07, 8.0 - 5.929)])
+        self.assertEqual(check.convention, CONVENTION_SUBTRACTS)
+
+    def test_missing_readings_are_skipped(self):
+        check = infer_apply_convention(
+            [("Orient PITCH", None, 11.83, 5.929),
+             ("Orient ROLL", -0.97, None, 0.922)])
+        self.assertEqual(check.convention, CONVENTION_UNKNOWN)
+        self.assertEqual(check.lines, ())
+
+    def test_angles_wrap_at_180(self):
+        # 179 + 5 lands at -176, which is 5 away, not 355.
+        check = infer_apply_convention(
+            [("Orient ROLL", 179.0, -176.0, 5.0)])
+        self.assertEqual(check.convention, CONVENTION_ADDS)
 
 
 if __name__ == "__main__":

@@ -470,6 +470,261 @@ def mappings_match(expected: ImuMapping, actual: ImuMapping,
     return mismatches
 
 
+# --------------------------------------------------------- UI value layer
+#
+# The panel edits text, the device stores float32, and the path between them
+# runs pull -> decode -> spin boxes -> rebuild -> patch. Every hop is a chance
+# for a value to come back changed, and the send-time verify cannot see it:
+# it compares the device against the same rebuilt mapping, so a transform
+# applied on the way out is confirmed rather than caught.
+#
+# Two rules keep that path honest, and both live here rather than in the GUI
+# so they can be tested without a display:
+#
+#   * a stored value is exactly what the device holds -- any convention
+#     adaptation belongs at capture time (build_auto_mapping), never here;
+#   * a field the operator did not touch is written back bit-identical, so
+#     pulling a config and sending it straight back is a no-op rather than a
+#     quiet rewrite to display precision (0.9223456 -> 0.922).
+
+FIELD_DECIMALS = 3
+
+
+def mapping_to_fields(mapping: ImuMapping, *,
+                      decimals: int = FIELD_DECIMALS) -> dict[str, object]:
+    """Panel values for a mapping: faces/frame as-is, numbers as text."""
+    def text(value: float) -> str:
+        return f"{value:.{decimals}f}"
+
+    return {
+        "x_plus_face": mapping.x_plus_face,
+        "z_plus_face": mapping.z_plus_face,
+        "frame": mapping.frame,
+        "use_manual_offset": bool(mapping.use_manual_offset),
+        "roll_offset": text(mapping.roll_offset),
+        "pitch_offset": text(mapping.pitch_offset),
+        "yaw_offset": text(mapping.yaw_offset),
+        "use_manual_gyro_bias": bool(mapping.use_manual_gyro_bias),
+        "gyro_x_bias": text(mapping.gyro_x_bias),
+        "gyro_y_bias": text(mapping.gyro_y_bias),
+        "gyro_z_bias": text(mapping.gyro_z_bias),
+    }
+
+
+def reconcile_field(text: str, held: float | None, *,
+                    decimals: int = FIELD_DECIMALS) -> float:
+    """Value to store for a box showing `text`, given it was rendered from
+    `held`.
+
+    `held` wins whenever `text` is merely its rounded display form: that is an
+    untouched field, and rewriting it would trade the stored precision for the
+    panel's. Unparseable text is treated the same way -- keep the value the box
+    came from rather than silently zeroing it.
+
+    The corollary is that an edit finer than the display cannot be entered
+    (typing 5.9291 over a held 5.92903 keeps the held value). At 3 decimals
+    that is 0.001 deg or deg/s, well under what the box can show.
+    """
+    try:
+        typed = float(str(text).strip())
+    except (TypeError, ValueError):
+        return 0.0 if held is None else held
+    if held is None or not math.isfinite(held):
+        return typed
+    if f"{held:.{decimals}f}" == f"{typed:.{decimals}f}":
+        return held
+    return typed
+
+
+def mapping_from_fields(fields: dict[str, object], *, uid: int,
+                        held: ImuMapping | None = None,
+                        decimals: int = FIELD_DECIMALS) -> ImuMapping:
+    """Rebuild a mapping from panel values.
+
+    `held` is the mapping the fields were rendered from, and is what makes a
+    pull/send round trip lossless -- see reconcile_field.
+    """
+    def number(key: str) -> float:
+        return reconcile_field(fields.get(key, ""),
+                               None if held is None else getattr(held, key),
+                               decimals=decimals)
+
+    return ImuMapping(
+        uid=uid,
+        x_plus_face=str(fields.get("x_plus_face", "DEFAULT")),
+        z_plus_face=str(fields.get("z_plus_face", "DEFAULT")),
+        frame=str(fields.get("frame", "FLU")),
+        use_manual_offset=bool(fields.get("use_manual_offset", False)),
+        roll_offset=number("roll_offset"),
+        pitch_offset=number("pitch_offset"),
+        yaw_offset=number("yaw_offset"),
+        use_manual_gyro_bias=bool(fields.get("use_manual_gyro_bias", False)),
+        gyro_x_bias=number("gyro_x_bias"),
+        gyro_y_bias=number("gyro_y_bias"),
+        gyro_z_bias=number("gyro_z_bias"),
+    )
+
+
+# ------------------------------------------------- post-send physical check
+#
+# mappings_match() proves the BYTES landed. It cannot prove the device does
+# with them what this tool assumed, and firmware is not consistent about it.
+# This tool stores the tilt and bias it MEASURED, on the convention that the
+# consumer subtracts them (see level_offset). Builds exist that ADD both
+# instead (3.89.10: vadd.f32 at 0x36F22 for the manual offset, 0x36E96 for the
+# gyro bias), and there a calibration doubles the error it was meant to
+# remove: a 5.9 deg mount tilt, stored as +5.929, came back at 11.8 deg
+# parked.
+#
+# The sign is therefore not assumed here. Given a parked reading either side
+# of a send, both models are scored against what the device actually did and
+# the better fit is reported. Nothing is negated automatically: the
+# convention has to be settled once, in firmware, not guessed per unit.
+
+CONVENTION_SUBTRACTS = "subtracts"
+CONVENTION_ADDS = "adds"
+CONVENTION_UNKNOWN = "inconclusive"
+
+
+@dataclass(frozen=True)
+class ApplyCheck:
+    """How the device applied a calibration, measured rather than assumed."""
+    convention: str
+    summary: str
+    lines: tuple[str, ...] = ()
+    worse: bool = False              # a channel's reading grew, not shrank
+
+    @property
+    def conclusive(self) -> bool:
+        return self.convention in (CONVENTION_SUBTRACTS, CONVENTION_ADDS)
+
+
+def effective_offsets(mapping: ImuMapping | None) -> tuple[float, float, float]:
+    """(roll, pitch, yaw) the device is really applying -- zeros when off."""
+    if mapping is None or not mapping.use_manual_offset:
+        return (0.0, 0.0, 0.0)
+    return (mapping.roll_offset, mapping.pitch_offset, mapping.yaw_offset)
+
+
+def effective_gyro_bias(mapping: ImuMapping | None
+                        ) -> tuple[float, float, float]:
+    """(x, y, z) gyro bias the device is really applying -- zeros when off."""
+    if mapping is None or not mapping.use_manual_gyro_bias:
+        return (0.0, 0.0, 0.0)
+    return (mapping.gyro_x_bias, mapping.gyro_y_bias, mapping.gyro_z_bias)
+
+
+def calibration_deltas(before: ImuMapping | None, after: ImuMapping
+                       ) -> tuple[tuple[float, float, float],
+                                  tuple[float, float, float]]:
+    """((roll, pitch, yaw), (gx, gy, gz)) CHANGE between two mappings.
+
+    The change, not the new values: the device applies the stored number rather
+    than an increment, so only the change shows up in the readings and only the
+    change is a valid input to infer_apply_convention.
+
+    A cleared flag counts as zero on that side, which makes turning a
+    calibration off a negative delta (and testable), while editing the numbers
+    behind an unticked box is no change at all.
+    """
+    offsets = tuple(new - old
+                    for new, old in zip(effective_offsets(after),
+                                        effective_offsets(before)))
+    bias = tuple(new - old
+                 for new, old in zip(effective_gyro_bias(after),
+                                     effective_gyro_bias(before)))
+    return offsets, bias
+
+
+def _wrap180(deg: float) -> float:
+    """Fold an angle difference into (-180, 180] so 179 -> -179 reads as 2."""
+    folded = math.fmod(deg + 180.0, 360.0)
+    if folded <= 0.0:
+        folded += 360.0
+    return folded - 180.0
+
+
+def infer_apply_convention(samples: Iterable[tuple[str, float | None,
+                                                   float | None, float]],
+                           *, wrap: bool = True,
+                           noise: float = 1.0) -> ApplyCheck:
+    """Score "the device subtracted it" against "the device added it".
+
+    ``samples`` are ``(label, before, after, applied)`` in the channel's own
+    units: degrees for Orient pitch/roll, deg/s for a gyro bias. ``before``
+    and ``after`` are parked readings either side of the send.
+
+    ``applied`` must be the CHANGE in the stored value -- new minus whatever
+    the device already held -- not the new value. The firmware applies the
+    stored number rather than an increment, so both models only stay valid
+    across a re-calibration if the caller passes the delta.
+
+    ``noise`` is how far a parked channel may wander between the two readings
+    before a fit stops counting as clean. A sample whose delta is inside that
+    noise is dropped: writing 0.1 deg cannot separate the two conventions,
+    and scoring it anyway would put a confident sign claim on screen from
+    nothing.
+    """
+    usable = []
+    for label, before, after, applied in samples:
+        if before is None or after is None:
+            continue
+        if not all(math.isfinite(v) for v in (before, after, applied)):
+            continue
+        if abs(applied) <= max(noise, 1e-9):
+            continue
+        usable.append((label, float(before), float(after), float(applied)))
+    if not usable:
+        return ApplyCheck(CONVENTION_UNKNOWN,
+                          "nothing changed by enough to show the sign")
+
+    def diff(a: float, b: float) -> float:
+        return _wrap180(a - b) if wrap else a - b
+
+    lines: list[str] = []
+    err_sub = err_add = span = 0.0
+    worse = False
+    for label, before, after, applied in usable:
+        one_sub = abs(diff(after, before - applied))
+        one_add = abs(diff(after, before + applied))
+        err_sub += one_sub
+        err_add += one_add
+        span += abs(applied)
+        if abs(after) > abs(before) + noise:
+            worse = True
+        lines.append(
+            f"{label}: {before:+.2f} -> {after:+.2f} after writing "
+            f"{applied:+.3f} (subtract model out by {one_sub:.2f}, "
+            f"add model out by {one_add:.2f})")
+
+    # The two models are 2x|applied| apart, so a clean fit puts one of them
+    # near zero and the other near that gap. Allow the parked noise per
+    # channel plus half the gap before a model stops being the obvious one.
+    tol = noise * len(usable) + 0.5 * span
+    sub_fits = err_sub <= tol
+    add_fits = err_add <= tol
+    if sub_fits and not add_fits:
+        return ApplyCheck(
+            CONVENTION_SUBTRACTS,
+            "device subtracted the calibration, as this tool assumes",
+            tuple(lines), worse)
+    if add_fits and not sub_fits:
+        return ApplyCheck(
+            CONVENTION_ADDS,
+            "device ADDED the calibration — stored values would have to be "
+            "negated on this build",
+            tuple(lines), worse)
+    if sub_fits and add_fits:
+        return ApplyCheck(CONVENTION_UNKNOWN,
+                          "change too small to separate the two conventions",
+                          tuple(lines), worse)
+    return ApplyCheck(
+        CONVENTION_UNKNOWN,
+        "neither convention explains the reading — did the device move, or "
+        "did faces change in the same send?",
+        tuple(lines), worse)
+
+
 def cross(a: Iterable[float], b: Iterable[float]) -> tuple[float, float, float]:
     ax, ay, az = a
     bx, by, bz = b
@@ -563,17 +818,29 @@ def remapped_accel_to_case(mapping: ImuMapping,
                            ) -> tuple[float, float, float]:
     """Rotate an *output-frame* accel vector back into enclosure/case coords.
 
-    Pure matrix inverse of the face remap + manual offsets. The live USB
-    accelerometer stream IS an output-frame vector -- the logger remaps those
-    channels, not just Orient -- so the viewer applies this to the stream
-    before posing the mesh or detecting the mount.
+    Inverse of the FACE REMAP ONLY. The live USB accelerometer stream is an
+    output-frame vector -- the logger remaps those channels, not just Orient --
+    so the viewer applies this to the stream before posing the mesh or
+    detecting the mount.
 
-    An earlier note here claimed the opposite, from a bench check that changed
-    Z Plus Face while X Plus Face stayed DEFAULT. Either face DEFAULT disables
-    the remap (see orientation_basis), so that check could not have moved the
-    stream. DEFAULT faces with offsets off give an identity preview.
+    Manual Offset is deliberately NOT undone here, because the firmware does
+    not apply it to the accelerometer. Measured on
+    REX03_A1_B014_SN0004248 (fw 3.89.10 RC), parked, FRONT/TOP/FLU, offsets on
+    with pitch +20 vs offsets off: accel identical to 0.03 deg
+    (+0.0049,+0.0191,+1.0157 vs +0.0044,+0.0192,+1.0159). A 20 deg rotation
+    would have put ~0.34 g on X and dropped Z to 0.94. The offsets land on the
+    Orient angles alone.
+
+    Two consequences. The mesh is posed from the true physical gravity even on
+    a calibrated unit, and re-running auto-detect there recomputes the same
+    offsets instead of drifting toward zero.
+
+    An earlier note here claimed the face remap did not reach the accel
+    channels, from a bench check that changed Z Plus Face while X Plus Face
+    stayed DEFAULT. Either face DEFAULT disables the remap (see
+    orientation_basis), so that check could not have moved the stream.
     """
-    return transform_vec(mapping_preview_matrix(mapping), accel)
+    return transform_vec(remapped_to_case_matrix(mapping), accel)
 
 
 # --------------------------------------------------------------- auto-mount
@@ -705,14 +972,20 @@ def build_auto_mapping(uid: int, forward_face: str, up_face: str, frame: str,
     firmware applies Manual Offset in). Do not pass the host enclosure/case
     vector -- on AIR that swaps roll/pitch (viewer.CHIP_MOUNT). Face detection
     (detect_mount_up) still uses the enclosure frame separately.
+
+    Captured values are quantised to the precision the panel and ReXdesk's XML
+    both use (FIELD_DECIMALS). That keeps the number on screen identical to the
+    number on the device, and it is what makes a later pull/send cycle a
+    byte-level no-op. 0.001 deg and 0.001 deg/s are far below sensor noise.
     """
     roll = pitch = yaw = 0.0
     if use_manual_offset and accel_sensor is not None:
-        roll, pitch, yaw = level_offset(forward_face, up_face, frame,
-                                        accel_sensor)
+        roll, pitch, yaw = (
+            round(v, FIELD_DECIMALS) for v in
+            level_offset(forward_face, up_face, frame, accel_sensor))
     gx = gy = gz = 0.0
     if use_manual_gyro_bias and gyro_bias is not None:
-        gx, gy, gz = gyro_bias
+        gx, gy, gz = (round(v, FIELD_DECIMALS) for v in gyro_bias)
     mapping = ImuMapping(
         uid=uid,
         x_plus_face=forward_face,
