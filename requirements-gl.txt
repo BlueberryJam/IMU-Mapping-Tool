@@ -1,13 +1,17 @@
-# Optional GPU renderer dependencies.
+# Highly recommended GPU renderer dependencies.
 #
-# The core viewer runs on pure Python + tkinter with NO third-party packages,
-# so it still works on a locked-down bench PC with no pip access. These are
-# only needed for the OpenGL renderer (the detailed FBX enclosure). Without
-# them the tool falls back to the software Tk renderer and says why.
+# Install into the SAME 32-bit Python the viewer uses:
 #
 #     py -3-32 -m pip install -r requirements-gl.txt
 #
-# Note: install under 32-bit Python (RGUSBdrv.dll is x86).
+# Do NOT use plain `pip` / `python -m pip` — those often hit 64-bit Python
+# while run_viewer.bat launches with `py -3-32`, leaving this env empty and
+# showing "No module named 'numpy'" / OpenGL unavailable.
+#
+# run_viewer.bat also auto-installs these if they are missing.
+#
+# Without them the core viewer still runs on the Tk software renderer, but a
+# complete install is the expected customer setup.
 
 PyOpenGL
 pyopengltk

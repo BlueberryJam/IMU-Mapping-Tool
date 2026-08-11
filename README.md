@@ -15,12 +15,15 @@ remapping back to the logger.
    copy any DLL yourself; the app picks it up automatically.
 2. **32-bit Python.** Required because the USB driver is x86.
    Install with `py install 3-32` if you do not already have it.
-3. **Device config.** The active config on the unit must route IMU channels to
+3. **OpenGL packages (highly recommended).** Needed for the detailed FBX
+   enclosure and the smoothest USB/config path. `run_viewer.bat` installs them
+   into 32-bit Python automatically if they are missing.
+4. **Device config.** The active config on the unit must route IMU channels to
    USB (`USB_MESSAGE` blocks). Without that you get a link but zero frames.
    That is a configuration issue, not an app bug.
 
-Optional: OpenGL packages for the detailed FBX view (see First run). Without
-them the app still runs on a built-in software renderer.
+Without OpenGL packages the app still runs on a built-in software renderer, but
+a complete install is the expected setup for customers.
 
 ---
 
@@ -35,11 +38,16 @@ them the app still runs on a built-in software renderer.
 2. Open a terminal in this folder (the one that contains `viewer.py` and
    `run_viewer.bat`).
 
-3. Optional, for the detailed 3D view:
+3. Install OpenGL packages into **32-bit** Python (also done automatically by
+   the bat on launch):
    ```bat
    py -3-32 -m pip install -r requirements-gl.txt
    ```
-   Skip this if the PC cannot use pip. The app will use the software renderer.
+
+   **Important:** use `py -3-32 -m pip`, not plain `pip` or `python -m pip`.
+   Plain pip often installs into 64-bit Python while the viewer runs under
+   32-bit — that produces `No module named 'numpy'` / “OpenGL renderer
+   unavailable” even though you just installed the packages.
 
 4. Save any open ReXdesk work. ReXdesk holds an exclusive USB handle.
 
@@ -47,6 +55,7 @@ them the app still runs on a built-in software renderer.
 
 6. Double-click **`run_viewer.bat`**
    - It closes ReXdesk if it is still open.
+   - It checks 32-bit Python and installs OpenGL deps if missing.
    - It finds `RGUSBdrv.dll` and starts the viewer under 32-bit Python.
    - If no device is attached yet, the window waits and attaches when one
      appears.
@@ -68,6 +77,8 @@ py -3-32 viewer.py --software
 - The header shows the device serial / firmware and `streaming - N samples`.
 - The 3D model moves when you tilt the logger.
 - Accelerometer values update on the right.
+- Switching to the GPU renderer should show the detailed FBX enclosure (no
+  “OpenGL renderer unavailable” dialog).
 
 ---
 
@@ -109,11 +120,15 @@ Toolbar icons: freeze stream, grid, renderer switch, and (AIR only) Ublox triad.
 | Symptom | Likely cause | What to try |
 |---|---|---|
 | Viewer will not start | No 32-bit Python | `py install 3-32` then `py -3-32 --version` |
+| `No module named 'numpy'` / OpenGL dialog | Packages in wrong Python | `py -3-32 -m pip install -r requirements-gl.txt` then fully restart the viewer |
 | Blocked / no device | ReXdesk still open, or nothing plugged in | Save work, run `run_viewer.bat` again, replug USB |
+| `DPConfigFileData failed (rc=6); no RXC written` | USB handle wedged (ReXdesk open, or race during pull) | Close ReXdesk, replug the logger, run `run_viewer.bat`, wait for streaming, then Pull again |
 | `RGUSBdrv.dll NOT FOUND` | ReXdesk missing | Install ReXdesk |
 | Link up but zero frames | Config has no `USB_MESSAGE` IMU routing | Load a config that streams IMU over USB |
-| Simple model instead of detailed FBX | OpenGL packages or FBX missing | Install `requirements-gl.txt`; keep the `.fbx` files next to `viewer.py` |
+| Simple model instead of detailed FBX | OpenGL packages or FBX missing | Install with `py -3-32 -m pip`; keep the `.fbx` files next to `viewer.py` |
 | Wrong product body on screen | Serial version guess wrong | Use the device dropdown (remembered per serial) |
+
+AI / assisted installs: see **`AGENTS.md`** (must use `py -3-32`, not plain pip).
 
 ---
 
@@ -134,9 +149,10 @@ The device dropdown can correct a wrong guess. That choice is stored per serial.
 
 | File | Role |
 |---|---|
-| `run_viewer.bat` | Closes ReXdesk if needed, then launches under 32-bit Python |
+| `run_viewer.bat` | Closes ReXdesk, ensures OpenGL deps on 32-bit Python, launches viewer |
+| `AGENTS.md` | Install rules for AI / assisted setup |
 | `viewer.py` | Main app: detection, live stream, 3D view, remapping UI |
-| `requirements-gl.txt` | Optional OpenGL packages |
+| `requirements-gl.txt` | Highly recommended OpenGL packages |
 | `device_ident.py` | Model detection and per-serial overrides |
 | `imu_rxc.py` | IMU mapping read / write |
 | `live_imu.py` | USB live stream |
@@ -179,12 +195,5 @@ override X/Y/Z. Auto-detection is a starting point, not the final word.
 
 ### Live stream API
 
-1. The live-buffer header (`buf[0:2]`) is a **byte count**, not a record count.
-2. Stop both live channels and wait ~0.4 s before starting a new session, or you
-   can get `rc=0` with no frames.
-
-### Known limits
-
-- Attitude is from accelerometer gravity, so yaw stays 0.
-- Meshes are simplified, not dimensionally exact.
-- A future non-`03` product with a different enclosure needs its own mesh key.
+See `live_imu.py` and the comments on `Poller` in `viewer.py`. Config pull/push
+must not race the live worker — that surfaces as `DPConfigFileData` `rc=6`.

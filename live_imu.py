@@ -5,7 +5,11 @@ TRANSPORT (from Influx's own ReXgenAPIDemo; the path proven 5/5 in
 02_Examples/02_live-data-streaming -- do not "improve" these signatures)
 
     DPUSBStartLiveData(1)        start streaming, channel 1
-    DPUSBGetLiveData(0, buf)     read on channel 0, buf is 512 bytes
+    DPUSBGetLiveData(0, buf)     read on channel 0 into a host buffer.
+                                 The vendor demo used 512 bytes; dense
+                                 configs (CAN + IMU, higher SamplingRate)
+                                 can emit larger payloads, so this module
+                                 uses a 4096-byte buffer.
                                  RETURN 0 == DATA PRESENT, >0 == no data.
                                  This is inverted from a normal status code.
     DPUSBStopLiveData(0)         stop
@@ -41,6 +45,7 @@ frames".
 from __future__ import annotations
 
 import ctypes
+import logging
 import math
 import struct
 import time
@@ -50,7 +55,16 @@ from dataclasses import dataclass, field
 from imu_rxc import ImuChannels
 
 U8 = c_ubyte
-BUF_SIZE = 512
+# Vendor demo used 512. Dense EDR configs (CAN catch-all + IMU) and higher
+# SamplingRate pack more records per GetLiveData; undersizing this buffer
+# overruns the ctypes array and wedges the DLL session ("ReXgen will not
+# connect"). Header byte_count is still a u16, so 4 KiB is a safe host side.
+BUF_SIZE = 4096
+# Cap how many GetLiveData calls one poll() drains so a saturated FIFO cannot
+# stall the worker forever.
+DRAIN_MAX = 32
+
+log = logging.getLogger("rexgen.live_imu")
 
 # Best-known mappings, tried before falling back to inference.
 KNOWN_MAPS = (
@@ -66,6 +80,14 @@ class Sample:
     uid: int
     value: float
     timestamp: float
+
+
+@dataclass(frozen=True)
+class DecodeResult:
+    """One GetLiveData buffer after decode."""
+    samples: list[Sample]
+    byte_count: int = 0
+    truncated: bool = False
 
 
 @dataclass
@@ -91,8 +113,8 @@ class ChannelStats:
         return sum(self.recent) / len(self.recent) if self.recent else 0.0
 
 
-def decode_buffer(raw: bytes) -> list[Sample]:
-    """Decode one 512-byte live buffer into samples.
+def decode_buffer(raw: bytes) -> DecodeResult:
+    """Decode one live USB buffer into samples.
 
     HEADER SEMANTICS -- CORRECTED 2026-07-21 against a live device.
     The vendor demo (and this repo's own docs) describe buf[0:2] as a RECORD
@@ -105,12 +127,16 @@ def decode_buffer(raw: bytes) -> list[Sample]:
 
     Each record is 8 header bytes + dlc payload bytes (12 total for a 4-byte
     float channel).
+
+    If the header claims more bytes than fit in `raw`, decode what is present
+    and set truncated=True so the caller can log buffer pressure.
     """
     if len(raw) < 2:
-        return []
+        return DecodeResult([])
     byte_count = raw[0] | (raw[1] << 8)
     if byte_count == 0:
-        return []
+        return DecodeResult([], byte_count=0)
+    truncated = (2 + byte_count) > len(raw)
     # Never walk past the buffer, whatever the header claims.
     end = min(2 + byte_count, len(raw))
 
@@ -126,7 +152,7 @@ def decode_buffer(raw: bytes) -> list[Sample]:
             if value == value and abs(value) < 1e9:
                 samples.append(Sample(uid, value, ticks / 100000.0))
         pos += 8 + dlc
-    return samples
+    return DecodeResult(samples, byte_count=byte_count, truncated=truncated)
 
 
 def resolve_axes(stats: dict[int, ChannelStats],
@@ -452,7 +478,12 @@ class LiveSession:
         self.dll = dll
         self._bind()
         self.started = False
+        self.start_rc = -1
+        self.last_byte_count = 0
+        self.last_drain_reads = 0
         self._buf = (U8 * BUF_SIZE)()
+        self._last_trunc_log = 0.0
+        self._last_pressure_log = 0.0
 
     def _bind(self) -> None:
         d = self.dll
@@ -488,20 +519,61 @@ class LiveSession:
         # frames arrive. Record it but do not abort on non-zero.
         self.start_rc = rc
         self.started = True
+        log.info("DPUSBStartLiveData rc=%s (buf=%d)", rc, BUF_SIZE)
         # Tiny pause so the first GetLiveData is not empty solely because the
         # device has not primed the buffer yet. Keep this short -- the viewer
         # polls in a loop anyway.
         time.sleep(0.05)
 
+    def _warn_truncated(self, byte_count: int) -> None:
+        now = time.monotonic()
+        if now - self._last_trunc_log < 2.0:
+            return
+        self._last_trunc_log = now
+        log.warning(
+            "live USB buffer truncated: header claims %d payload bytes, "
+            "host buffer holds %d (BUF_SIZE=%d)",
+            byte_count, BUF_SIZE - 2, BUF_SIZE)
+
+    def _warn_drain_pressure(self) -> None:
+        now = time.monotonic()
+        if now - self._last_pressure_log < 2.0:
+            return
+        self._last_pressure_log = now
+        log.warning(
+            "live USB FIFO still full after %d GetLiveData drains "
+            "(last byte_count=%d)",
+            DRAIN_MAX, self.last_byte_count)
+
     def poll(self) -> list[Sample]:
-        """One read. Returns [] when no data was waiting."""
+        """Drain up to DRAIN_MAX pending reads. Returns [] when none waiting."""
         if not self.started:
             return []
-        ctypes.memset(self._buf, 0, BUF_SIZE)
-        rc = int(self.dll.DPUSBGetLiveData(0, ctypes.byref(self._buf)))
-        if rc != 0:          # NOTE: 0 means data present. Inverted.
-            return []
-        return decode_buffer(bytes(self._buf))
+        samples: list[Sample] = []
+        truncated_any = False
+        max_byte_count = 0
+        reads = 0
+        for _ in range(DRAIN_MAX):
+            ctypes.memset(self._buf, 0, BUF_SIZE)
+            rc = int(self.dll.DPUSBGetLiveData(0, ctypes.byref(self._buf)))
+            if rc != 0:          # NOTE: 0 means data present. Inverted.
+                break
+            reads += 1
+            result = decode_buffer(bytes(self._buf))
+            samples.extend(result.samples)
+            if result.byte_count > max_byte_count:
+                max_byte_count = result.byte_count
+            if result.truncated:
+                truncated_any = True
+        else:
+            # Hit the drain cap while the FIFO still had data.
+            self._warn_drain_pressure()
+
+        self.last_byte_count = max_byte_count
+        self.last_drain_reads = reads
+        if truncated_any:
+            self._warn_truncated(max_byte_count)
+        return samples
 
     def stop(self) -> None:
         """Stop both channels -- starting uses 1, reading uses 0."""
